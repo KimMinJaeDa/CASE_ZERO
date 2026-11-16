@@ -1,10 +1,13 @@
 # CASE ZERO — Module Interface Specification
 
-**Project:** CASE ZERO  
-**Team:** 13  
-**Version:** 1.0
+**Project:** CASE ZERO
+**Course:** ELEC462 System Programming
+**Team:** 13
+**Version:** 2.0
+**Environment:** Ubuntu 24.04 / WSL2
+**Language:** C
 
-> 이 문서는 CASE ZERO의 모듈 간 공개 인터페이스를 정의한다. 모든 팀원과 AI 에이전트는 본 문서의 함수 원형, 데이터 구조, IPC 규칙 및 반환값 규약을 준수해야 한다.
+> This document defines the public interfaces between CASE ZERO modules, including function prototypes, shared data structures, IPC messages, event handling, and return value conventions. All team members and AI coding agents must follow this specification.
 
 ---
 
@@ -12,24 +15,58 @@
 
 ### 1.1 General Rules
 
-1. 각 모듈은 공개 헤더 파일(.h)을 제공한다.
-2. 다른 모듈은 공개 헤더를 include하여 기능을 사용한다.
-3. 다른 모듈의 내부 구현 파일(.c)을 직접 include하지 않는다.
-4. 공개 함수의 이름, 반환형, 매개변수는 임의로 변경하지 않는다.
-5. API 변경 시 관련 모듈에 영향을 공유한다.
-6. 공통 데이터 구조체는 한 곳에서 정의하고 재사용한다.
-7. 함수의 성공 및 실패 조건을 명확히 정의한다.
+1. Each module must provide a public header file (`.h`).
+2. Other modules must include the public header to use its functions.
+3. Modules must not directly include another module's implementation file (`.c`).
+4. Public function names, return types, and parameters must not be changed without agreement.
+5. API changes must be communicated to all affected module owners.
+6. Shared data structures must have a single authoritative definition.
+7. Every public function must have clearly defined success and failure conditions.
+8. Module implementations must follow the interfaces defined in this document.
+9. All IPC messages must follow the message format and communication rules specified here.
 
 ### 1.2 Module Ownership
 
 | Module | Owner | Directory |
 |---|---|---|
-| Game | A | `src/game/` |
-| Shell | B | `src/shell/` |
-| Filesystem | B | `src/filesystem/` |
-| Evidence | B | `src/evidence/` |
-| Timeline | B | `src/timeline/` |
-| Guardian | C | `src/guardian/` |
+| Game | A — 김민재 | `src/game/` |
+| Shell | B — 김도연 | `src/shell/` |
+| Filesystem | B — 김도연 | `src/filesystem/` |
+| Evidence | B — 김도연 | `src/evidence/` |
+| Timeline | B — 김도연 | `src/timeline/` |
+| Guardian | C — 이은호 | `src/guardian/` |
+
+### 1.3 Module Responsibilities
+
+**A — Game**
+
+- Game UI and game state management
+- Player movement and interaction
+- Shell integration
+- Evidence API integration
+- Guardian API integration
+- Guardian event handling
+- Evidence access control integration
+- Overall program integration
+
+**B — Shell, Filesystem, Evidence**
+
+- Shell implementation
+- Sandboxed filesystem access
+- File metadata analysis
+- Evidence validation and registration
+- Timeline management
+- Evidence access control inside Shell
+
+**C — Guardian**
+
+- Guardian Process creation and termination
+- IPC communication
+- Evidence ID registration and authentication
+- Monitor Thread management
+- inotify-based file monitoring
+- Guardian event generation
+- Guardian logging
 
 ---
 
@@ -37,7 +74,7 @@
 
 ### 2.1 GuardianEvent
 
-파일: `src/guardian/guardian.h`
+File: `src/guardian/guardian.h`
 
 ```c
 typedef struct {
@@ -47,48 +84,82 @@ typedef struct {
 } GuardianEvent;
 ```
 
-용도:
+Purpose:
 
-Guardian Process에서 Game Process로 전달되는 이벤트 정보를 저장한다.
+`GuardianEvent` is the application-level event structure returned to the Game module through `guardian_poll_event()`.
+
+It is not transmitted directly through IPC.
+
+Event types:
+
+```c
+enum {
+    GUARDIAN_EVENT_FILE_CHANGED = 1,
+    GUARDIAN_EVENT_REGISTER_RESULT,
+    GUARDIAN_EVENT_UNLOCK_RESULT,
+    GUARDIAN_EVENT_ERROR
+};
+```
+
+Field definitions:
 
 | Field | Meaning |
 |---|---|
-| `type` | 이벤트 종류 |
-| `value` | 이벤트 결과 또는 상태 |
-| `message` | 이벤트 설명 |
+| `type` | Event type |
+| `value` | Event result, status, or event-specific value |
+| `message` | Event description |
+
+Value conventions:
+
+| Event | `value` |
+|---|---|
+| `GUARDIAN_EVENT_FILE_CHANGED` | File change event type |
+| `GUARDIAN_EVENT_REGISTER_RESULT` | 1: registration accepted, 0: rejected |
+| `GUARDIAN_EVENT_UNLOCK_RESULT` | 1: approved, 0: denied |
+| `GUARDIAN_EVENT_ERROR` | Error code |
 
 ### 2.2 GuardianMessage
 
-파일: `src/guardian/ipc.h`
+File: `src/guardian/ipc.h`
 
 ```c
 typedef struct {
     int type;
+    int value;
     char evidence_id[16];
     char data[128];
 } GuardianMessage;
 ```
 
-용도:
+Purpose:
 
-Game Process와 Guardian Process 사이의 IPC 메시지 형식이다.
+`GuardianMessage` is the fixed-size message structure used for communication between Game Process and Guardian Process.
+
+Field definitions:
 
 | Field | Meaning |
 |---|---|
-| `type` | 메시지 종류 |
-| `evidence_id` | 증거 ID |
-| `data` | 추가 데이터 |
+| `type` | Message type |
+| `value` | Result, status, or event-specific value |
+| `evidence_id` | Evidence identifier |
+| `data` | Additional information or description |
 
-두 프로세스는 반드시 동일한 구조체 정의를 사용한다.
+Rules:
+
+- All IPC messages must use `GuardianMessage`.
+- Both processes must use the same structure definition.
+- `GuardianMessage` is transmitted using `sizeof(GuardianMessage)`.
+- String fields must be NUL-terminated.
+- The receiver must validate message types and string termination.
+- `GuardianMessage` and `GuardianEvent` must not be duplicated or confused.
 
 ---
 
 ## 3. Guardian API
 
-담당: C  
-호출 담당: A
-
-파일: `src/guardian/guardian.h`
+**Owner:** C
+**Caller:** A
+**Header:** `src/guardian/guardian.h`
 
 ```c
 #ifndef GUARDIAN_H
@@ -102,6 +173,7 @@ typedef struct {
 
 enum {
     GUARDIAN_EVENT_FILE_CHANGED = 1,
+    GUARDIAN_EVENT_REGISTER_RESULT,
     GUARDIAN_EVENT_UNLOCK_RESULT,
     GUARDIAN_EVENT_ERROR
 };
@@ -125,22 +197,34 @@ void guardian_stop(void);
 int guardian_start(const char *watch_path);
 ```
 
-기능:
+Purpose:
 
-- IPC 채널 생성
-- Guardian Process 생성
-- Guardian 초기화
-- 감시 대상 경로 전달
-- Guardian 내부 Monitor Thread 시작
+Starts the Guardian Process and initializes its monitoring system.
 
-반환값:
+Responsibilities:
 
-- `0`: 성공
-- `-1`: 실패
+1. Create an IPC channel using `socketpair()`.
+2. Create the Guardian Process using `fork()`.
+3. Close unused IPC file descriptors in both processes.
+4. Send `MSG_START` containing the monitoring path.
+5. Initialize the monitoring system in the Guardian Process.
+6. Create the Monitor Thread.
+7. Receive the initialization result through `MSG_START_RESULT`.
 
-호출 시점:
+Return values:
 
-게임 초기화 단계.
+- `0`: Guardian initialized successfully.
+- `-1`: Initialization failure, process creation failure, communication failure, or initialization timeout.
+
+Rules:
+
+- `watch_path` must be a valid, NUL-terminated path.
+- The path must fit inside `GuardianMessage.data`.
+- The maximum path length is 127 bytes.
+- Guardian must be fully initialized before `guardian_start()` returns success.
+- `guardian_start()` must synchronously receive and consume `MSG_START_RESULT`.
+- `MSG_START_RESULT` must not be exposed through `guardian_poll_event()`.
+- The Game Process must not start other threads before Guardian initialization when using this fork-based architecture.
 
 ### 3.2 guardian_submit_evidence()
 
@@ -148,20 +232,34 @@ int guardian_start(const char *watch_path);
 int guardian_submit_evidence(const char *evidence_id);
 ```
 
-기능:
+Purpose:
 
-- Game Process에서 증거 ID를 Guardian에 전달한다.
-- Guardian은 전달받은 ID를 등록 목록에 저장한다.
-- 중복 ID는 중복 등록하지 않는다.
+Sends a validated evidence ID from Game Process to Guardian Process.
 
-반환값:
+Responsibilities:
 
-- `0`: IPC 전달 성공
-- `-1`: 전달 실패
+1. Validate the argument.
+2. Create a `MSG_REGISTER_EVIDENCE` message.
+3. Send the message through IPC.
+4. Guardian receives and processes the evidence ID.
+5. Guardian returns `MSG_REGISTER_RESULT`.
 
-주의:
+Return values:
 
-이 함수의 성공은 증거의 내용이 유효하다는 의미가 아니다. B가 먼저 증거를 검증해야 한다.
+- `0`: IPC message sent successfully.
+- `-1`: Invalid argument or communication failure.
+
+Important:
+
+A return value of `0` means only that the IPC message was sent successfully.
+
+It does not guarantee that Guardian accepted the evidence ID.
+
+The actual registration result is delivered asynchronously through `GUARDIAN_EVENT_REGISTER_RESULT`.
+
+Duplicate evidence IDs must not be registered more than once.
+
+Only evidence validated by B may be submitted to Guardian.
 
 ### 3.3 guardian_request_unlock()
 
@@ -169,16 +267,24 @@ int guardian_submit_evidence(const char *evidence_id);
 int guardian_request_unlock(void);
 ```
 
-기능:
+Purpose:
 
-- Guardian에 Evidence 접근 인증을 요청한다.
+Requests authorization to access protected Evidence.
 
-반환값:
+Responsibilities:
 
-- `0`: 요청 전송 성공
-- `-1`: 요청 전송 실패
+1. Send `MSG_UNLOCK_REQUEST`.
+2. Guardian checks the required evidence IDs.
+3. Guardian sends `MSG_UNLOCK_RESULT`.
 
-실제 승인 결과는 `guardian_poll_event()`를 통해 확인한다.
+Return values:
+
+- `0`: Request successfully transmitted.
+- `-1`: Request transmission failure.
+
+The actual authorization result must be received through `guardian_poll_event()`.
+
+A successful request transmission does not mean authorization has been granted.
 
 ### 3.4 guardian_poll_event()
 
@@ -186,18 +292,40 @@ int guardian_request_unlock(void);
 int guardian_poll_event(int timeout_ms, GuardianEvent *event);
 ```
 
-기능:
+Purpose:
 
-- Guardian에서 전달한 이벤트를 확인한다.
-- 지정한 시간 동안 이벤트를 기다린다.
+Receives asynchronous Guardian events and converts IPC messages into `GuardianEvent`.
 
-반환값:
+Return values:
 
-- `1`: 이벤트 수신
-- `0`: 시간 초과
-- `-1`: 통신 오류
+- `1`: Event received successfully.
+- `0`: Timeout; no event received.
+- `-1`: Invalid argument or communication error.
 
-`event`는 유효한 포인터여야 한다.
+Timeout rules:
+
+| `timeout_ms` | Behavior |
+|---|---|
+| `0` | Return immediately if no event is available |
+| Positive | Wait for the specified number of milliseconds |
+| `-1` | Wait indefinitely |
+
+Rules:
+
+- `event` must not be `NULL`.
+- The function must convert received `GuardianMessage` data into `GuardianEvent`.
+- IPC messages must be validated before conversion.
+- Unknown message types must be treated as errors.
+- The function must not silently discard important registration or authorization results.
+
+The Game module should normally use non-blocking polling (`timeout_ms = 0`) inside the game loop to prevent the UI from freezing.
+
+Event delivery rules:
+
+- Each call to `guardian_poll_event()` receives at most one IPC message.
+- Unprocessed messages remain buffered in the `SOCK_SEQPACKET` socket until received.
+- Registration results, authorization results, file-change events, and error notifications must not be intentionally discarded.
+- IPC buffer exhaustion or communication failure must be reported as an error.
 
 ### 3.5 guardian_stop()
 
@@ -205,24 +333,30 @@ int guardian_poll_event(int timeout_ms, GuardianEvent *event);
 void guardian_stop(void);
 ```
 
-기능:
+Purpose:
 
-- Guardian 종료 요청
-- Monitor Thread 종료
-- 파일 감시 자원 정리
-- Guardian Process 회수
-- IPC 파일 디스크립터 정리
+Terminates Guardian and releases all associated resources.
 
-게임 종료 시 반드시 호출한다.
+Termination sequence:
+
+1. Game sends `MSG_SHUTDOWN`.
+2. Guardian requests Monitor Thread termination.
+3. Guardian waits for the Monitor Thread using `pthread_join()`.
+4. Guardian closes inotify resources.
+5. Guardian closes its IPC file descriptor.
+6. Guardian Process terminates.
+7. Game waits for the child process using `waitpid()`.
+8. Game closes remaining IPC resources.
+
+`guardian_stop()` must be called during normal game termination if Guardian was successfully started.
 
 ---
 
 ## 4. Evidence API
 
-담당: B  
-호출 담당: A
-
-파일: `src/evidence/evidence.h`
+**Owner:** B
+**Caller:** A
+**Header:** `src/evidence/evidence.h`
 
 ```c
 #ifndef EVIDENCE_H
@@ -245,12 +379,14 @@ void evidence_cleanup(void);
 int evidence_init(void);
 ```
 
-증거 시스템을 초기화한다.
+Purpose:
 
-반환값:
+Initializes the evidence management system.
 
-- `0`: 성공
-- `-1`: 실패
+Return values:
+
+- `0`: Success.
+- `-1`: Initialization failure.
 
 ### 4.2 evidence_register()
 
@@ -258,19 +394,18 @@ int evidence_init(void);
 int evidence_register(const char *evidence_id);
 ```
 
-기능:
+Purpose:
 
-- 증거 ID가 유효한지 검사한다.
-- 중복 등록 여부를 확인한다.
-- 신규 증거를 등록한다.
+Validates and registers an evidence ID in the Game Process.
 
-반환값:
+Responsibilities:
 
-- `1`: 신규 등록 성공
-- `0`: 이미 등록된 증거
-- `-1`: 잘못된 ID 또는 등록 실패
+1. Validate the evidence ID.
+2. Check whether the ID is part of the required evidence list.
+3. Check for duplicate registration.
+4. Register a new valid evidence ID.
 
-초기 필수 증거:
+Required evidence:
 
 ```text
 E-01
@@ -278,20 +413,32 @@ E-02
 E-03
 ```
 
+Return values:
+
+- `1`: New evidence successfully registered.
+- `0`: Evidence already registered.
+- `-1`: Invalid ID or registration failure.
+
+Rules:
+
+- Only B's validation logic may authorize evidence registration.
+- Opening or reading a file must not automatically register it.
+- Duplicate IDs must not increase the registered evidence count.
+
 ### 4.3 evidence_is_complete()
 
 ```c
 int evidence_is_complete(void);
 ```
 
-기능:
+Purpose:
 
-필수 증거 3개가 모두 등록되었는지 확인한다.
+Checks whether all required evidence has been registered.
 
-반환값:
+Return values:
 
-- `1`: 완료
-- `0`: 미완료
+- `1`: All required evidence registered.
+- `0`: Required evidence is incomplete.
 
 ### 4.4 evidence_cleanup()
 
@@ -299,156 +446,287 @@ int evidence_is_complete(void);
 void evidence_cleanup(void);
 ```
 
-증거 시스템의 자원을 정리한다.
+Purpose:
+
+Releases resources used by the evidence management system.
 
 ---
 
 ## 5. Shell API
 
-담당: B  
-호출 담당: A
+**Owner:** B
+**Caller:** A
+**Header:** `src/shell/shell.h`
 
-파일: `src/shell/shell.h`
-
-현재 프로토타입에서 사용 중인 호출 형태:
+Existing API:
 
 ```c
-shell_run("data/case01");
+#ifndef CASE01_SHELL_H
+#define CASE01_SHELL_H
+
+int shell_run(const char *case_directory);
+
+int shell_set_evidence_access(int enabled);
+
+#endif
 ```
 
-B는 기존 `shell.h`에 정의된 함수 원형과 구현을 유지한다.
+### 5.1 shell_run()
 
-Shell의 함수 원형을 변경할 경우 A와 협의한다.
+```c
+int shell_run(const char *case_directory);
+```
 
-Shell은 게임과 독립적으로 동작하는 자체 터미널 인터페이스를 제공한다.
+Purpose:
 
-Evidence 디렉터리 접근은 Guardian 승인 상태와 연동한다.
+Runs the sandboxed investigation Shell.
+
+The existing function signature must be preserved.
+
+Return values:
+
+- `0`: Shell terminated normally.
+- `-1`: Shell root directory could not be opened.
+
+### 5.2 shell_set_evidence_access()
+
+```c
+int shell_set_evidence_access(int enabled);
+```
+
+Purpose:
+
+Controls access to the protected Evidence directory inside the custom Shell.
+
+Parameters:
+
+- `enabled = 0`: Deny Evidence access.
+- `enabled = 1`: Allow Evidence access.
+
+Return values:
+
+- `0`: Access state changed successfully.
+- `-1`: Invalid argument or internal error.
+
+Rules:
+
+1. Evidence access must be disabled by default.
+2. A calls this function after receiving Guardian authorization results.
+3. Guardian approval allows A to enable Evidence access.
+4. Guardian denial must keep Evidence access disabled.
+5. Guardian communication failure must disable Evidence access.
+6. Shell must enforce this state when processing file access commands.
+7. `shell_run()` must start with Evidence access disabled.
+8. All commands that can access files or directories, including `ls`, `cd`, `cat`, and `stat`, must enforce the Evidence access state.
+9. This API controls the game's internal Shell logic and does not modify actual Linux filesystem permissions.
+
+B is responsible for implementing the access control logic.
+
+A is responsible for connecting Guardian authorization results to this API.
 
 ---
 
 ## 6. IPC Specification
 
-담당: C
+**Owner:** C
 
 ### 6.1 Communication Method
 
-다음 방식을 사용한다.
+The system uses:
 
 ```c
 socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv);
 ```
 
-특징:
+Characteristics:
 
-- 로컬 프로세스 간 양방향 통신
-- 메시지 단위 송수신
-- 별도 네트워크 서버 불필요
+- Bidirectional local process communication
+- Message-oriented transmission
+- No external network server required
+- Message boundaries are preserved
 
 ### 6.2 Message Types
 
-공통 메시지 유형:
+File: `src/guardian/ipc.h`
 
-| Type | Direction | Description |
+```c
+#ifndef IPC_H
+#define IPC_H
+
+typedef struct {
+    int type;
+    int value;
+    char evidence_id[16];
+    char data[128];
+} GuardianMessage;
+
+enum {
+    MSG_START = 1,
+    MSG_START_RESULT,
+    MSG_REGISTER_EVIDENCE,
+    MSG_REGISTER_RESULT,
+    MSG_UNLOCK_REQUEST,
+    MSG_SHUTDOWN,
+    MSG_FILE_CHANGED,
+    MSG_UNLOCK_RESULT,
+    MSG_ERROR
+};
+
+#endif
+```
+
+Message definitions:
+
+| Message | Direction | Description |
 |---|---|---|
-| `MSG_START` | Game → Guardian | Guardian 초기화 |
-| `MSG_REGISTER_EVIDENCE` | Game → Guardian | 증거 ID 전달 |
-| `MSG_UNLOCK_REQUEST` | Game → Guardian | 인증 요청 |
-| `MSG_SHUTDOWN` | Game → Guardian | 종료 요청 |
-| `MSG_FILE_CHANGED` | Guardian → Game | 파일 변경 이벤트 |
-| `MSG_UNLOCK_RESULT` | Guardian → Game | 인증 결과 |
-| `MSG_ERROR` | Guardian → Game | 오류 전달 |
+| `MSG_START` | Game → Guardian | Guardian initialization request |
+| `MSG_START_RESULT` | Guardian → Game | Initialization result |
+| `MSG_REGISTER_EVIDENCE` | Game → Guardian | Evidence registration request |
+| `MSG_REGISTER_RESULT` | Guardian → Game | Evidence registration result |
+| `MSG_UNLOCK_REQUEST` | Game → Guardian | Authorization request |
+| `MSG_UNLOCK_RESULT` | Guardian → Game | Authorization result |
+| `MSG_SHUTDOWN` | Game → Guardian | Guardian termination request |
+| `MSG_FILE_CHANGED` | Guardian → Game | File modification event |
+| `MSG_ERROR` | Guardian → Game | Error notification |
 
-실제 enum 상수는 `ipc.h`에 정의한다.
+### 6.3 Message Value Conventions
 
-### 6.3 Message Flow
+| Message | `value` |
+|---|---|
+| `MSG_START` | Unused |
+| `MSG_START_RESULT` | 1: Success, 0: Failure |
+| `MSG_REGISTER_EVIDENCE` | Unused |
+| `MSG_REGISTER_RESULT` | 1: Accepted, 0: Rejected |
+| `MSG_UNLOCK_REQUEST` | Unused |
+| `MSG_UNLOCK_RESULT` | 1: Approved, 0: Denied |
+| `MSG_SHUTDOWN` | Unused |
+| `MSG_FILE_CHANGED` | File change event type |
+| `MSG_ERROR` | Error code |
 
-#### Guardian Start
+### 6.4 Message Field Conventions
+
+`evidence_id`:
+
+- Used by `MSG_REGISTER_EVIDENCE`.
+- Must contain a valid evidence ID.
+- Must be NUL-terminated.
+
+`data`:
+
+- Used by `MSG_START` to carry the monitoring path.
+- Used by response and event messages to carry descriptions or additional information.
+- Must be NUL-terminated.
+- Maximum string length is 127 bytes.
+
+Unused fields must be initialized to zero.
+
+### 6.5 Message Flow
+
+**Guardian Initialization**
 
 ```text
-Game
- |
- | MSG_START
- v
-Guardian
- |
- | Initialize Monitor
- v
-Monitor Thread Started
+Game Process
+    |
+    | MSG_START
+    | data = watch_path
+    v
+Guardian Process
+    |
+    | Initialize inotify
+    | Create Monitor Thread
+    |
+    v
+MSG_START_RESULT
+    |
+    v
+Game Process
 ```
 
-#### Evidence Registration
+**Evidence Registration**
 
 ```text
-Game
- |
- | MSG_REGISTER_EVIDENCE
- | evidence_id = "E-01"
- v
-Guardian
- |
- | Store Evidence ID
- v
-Response / Event
+Game Process
+    |
+    | MSG_REGISTER_EVIDENCE
+    | evidence_id = "E-01"
+    v
+Guardian Process
+    |
+    | Validate evidence ID
+    | Store unique ID
+    |
+    v
+MSG_REGISTER_RESULT
+    |
+    v
+Game Process
 ```
 
-#### Unlock Request
+**Unlock Request**
 
 ```text
-Game
- |
- | MSG_UNLOCK_REQUEST
- v
-Guardian
- |
- | Check E-01, E-02, E-03
- |
- +---- Missing Evidence ----> DENIED
- |
- +---- All Registered ------> APPROVED
- |
- v
+Game Process
+    |
+    | MSG_UNLOCK_REQUEST
+    v
+Guardian Process
+    |
+    | Check E-01, E-02, E-03
+    |
+    +---- Missing Evidence ----> DENIED
+    |
+    +---- All Registered ------> APPROVED
+    |
+    v
 MSG_UNLOCK_RESULT
- |
- v
-Game
+    |
+    v
+Game Process
 ```
 
-### 6.4 IPC Rules
+### 6.6 IPC Rules
 
-- 모든 메시지는 `GuardianMessage` 형식을 사용한다.
-- 메시지 송수신 크기를 검증한다.
-- 문자열은 고정 크기 배열의 범위를 초과하지 않도록 한다.
-- 예상하지 못한 메시지 유형은 오류로 처리한다.
-- IPC 오류 발생 시 프로그램이 비정상 종료되지 않도록 한다.
-- Guardian 종료 시 남은 메시지 및 자원을 정리한다.
+1. All messages must use `GuardianMessage`.
+2. All messages must be sent and received using `sizeof(GuardianMessage)`.
+3. The receiver must validate the received message size.
+4. All string fields must be NUL-terminated.
+5. Invalid message types must be rejected.
+6. IPC failures must not cause uncontrolled program termination.
+7. Message transmission success must be distinguished from request processing success.
+8. The Guardian Process must not trust arbitrary evidence IDs without validation.
+9. Both processes must initialize unused fields to zero.
+10. The `SOCK_SEQPACKET` message boundary must be preserved.
+11. Receivers must use `recvmsg()` or an equivalent method that detects truncated packets.
+12. Receivers must reject packets whose received size is not exactly `sizeof(GuardianMessage)`.
+13. Receivers must check `MSG_TRUNC` and reject truncated packets.
 
 ---
 
 ## 7. Monitor Interface
 
-담당: C
+**Owner:** C
+**Execution:** Guardian Process
+**Directory:** `src/guardian/`
 
-파일: `src/guardian/monitor.h`
+The Monitor module runs inside the Guardian Process.
 
-Monitor 모듈은 Guardian Process 내부에서 실행된다.
+Responsibilities:
 
-기능:
+- Initialize file monitoring.
+- Register inotify watches.
+- Detect file creation.
+- Detect file modification.
+- Detect file deletion.
+- Generate file change events.
+- Release monitoring resources.
 
-- 감시 디렉터리 초기화
-- inotify watch 등록
-- 파일 생성 감지
-- 파일 수정 감지
-- 파일 삭제 감지
-- 이벤트 전달
-- 자원 정리
-
-감시 대상:
+Monitoring target:
 
 ```text
 data/case01/Evidence/
 ```
 
-사용 기술:
+Required technologies:
 
 ```c
 inotify_init1()
@@ -459,17 +737,53 @@ pthread_create()
 pthread_join()
 ```
 
-Monitor Thread는 C의 Guardian 모듈에서 생성하고 종료한다.
+### 7.1 Monitor Thread Rules
 
-A는 Monitor Thread를 직접 생성하거나 제어하지 않는다.
+1. Guardian Process creates the Monitor Thread.
+2. Monitor Thread runs independently from the Guardian IPC handler.
+3. Monitor Thread must not directly modify Game Process state.
+4. Monitor Thread reports file events to the Guardian IPC handler.
+5. Guardian IPC handler sends `MSG_FILE_CHANGED` to Game Process.
+6. Guardian Process is responsible for Monitor Thread termination.
+7. All inotify file descriptors and related resources must be released.
+
+### Internal Monitor-to-Handler Communication
+
+The Monitor Thread reports detected events to the Guardian IPC handler through an internal pipe.
+
+- The pipe is created and owned by the Guardian Process.
+- The Monitor Thread writes event records to the pipe.
+- The Guardian IPC handler monitors the pipe and Game IPC socket using `poll()`.
+- The IPC handler reads pipe events and converts them into `MSG_FILE_CHANGED` messages.
+- The Monitor Thread must not write directly to the Game IPC socket.
+- Pipe creation, read/write errors, and descriptor cleanup are handled by C.
+- The pipe is closed only after the Monitor Thread has terminated.
+
+The internal pipe is an implementation detail of the Guardian Process and is not part of the public Game-to-Guardian IPC protocol.
+
+A must not create or directly control the Monitor Thread.
+
+### 7.2 File Change Event Types
+
+The following event categories should be distinguished:
+
+- File created
+- File modified
+- File deleted
+
+The exact inotify event masks and their conversion into the `MSG_FILE_CHANGED.value` field are implemented by C.
 
 ---
 
 ## 8. Evidence Registration and Authentication Flow
 
-증거 검증은 B가 담당하고 Guardian 인증은 C가 담당한다.
+Evidence validation is handled by B.
 
-전체 흐름:
+Guardian authentication is handled by C.
+
+Game flow integration is handled by A.
+
+### 8.1 Registration Flow
 
 ```text
 Player
@@ -478,135 +792,258 @@ Player
 Investigate File
   |
   v
-B: Validate Evidence
+B: Validate Evidence Content
   |
   v
 evidence_register()
   |
   v
-A: Receive Result
+A: Receive Validation Result
+  |
+  +---- Invalid ----> Continue Investigation
+  |
+  +---- Duplicate --> No New Registration
   |
   v
 guardian_submit_evidence()
   |
   v
-C: Store Evidence ID
+C: Receive MSG_REGISTER_EVIDENCE
   |
   v
-All Required IDs Received?
+C: Store Unique Evidence ID
+  |
+  v
+MSG_REGISTER_RESULT
+  |
+  v
+A: guardian_poll_event()
+  |
+  v
+Registration Result
+```
+
+### 8.2 Authentication Flow
+
+```text
+Game Process
+  |
+  v
+Check evidence_is_complete()
   |
   +---- NO ----> Continue Investigation
   |
-  +---- YES ---> Unlock Request
-                    |
-                    v
-                Guardian
-                    |
-                    v
-             Unlock Result
-                    |
-                    v
-                Game (A)
-                    |
-                    v
-             Evidence Access
+  +---- YES ---> guardian_request_unlock()
+                     |
+                     v
+                 Guardian
+                     |
+                     v
+             Check E-01, E-02, E-03
+                     |
+                     v
+               MSG_UNLOCK_RESULT
+                     |
+                     v
+             guardian_poll_event()
+                     |
+              +------+------+
+              |             |
+            DENIED        APPROVED
+              |             |
+              v             v
+       Shell Access    Shell Access
+          BLOCKED         ALLOWED
 ```
 
-중요 사항:
+### 8.3 Important Rules
 
-- B가 검증하지 않은 증거를 A가 임의로 Guardian에 전달하지 않는다.
-- C는 증거의 스토리적 진실성을 판단하지 않는다.
-- Guardian은 등록된 증거 ID의 충족 여부만 판단한다.
-- 실제 Evidence 접근 허용은 A와 B의 게임 및 Shell 로직에서 처리한다.
+- B must validate evidence before A submits its ID to Guardian.
+- C checks evidence IDs but does not judge the story or identify the culprit.
+- Duplicate evidence IDs count only once.
+- All three required IDs must be registered before authorization is granted.
+- Guardian authorization must be received before protected Evidence access is enabled.
+- A is responsible for updating Shell access state.
+- Guardian communication errors must result in protected Evidence access being denied.
+- Registration and authorization results must be handled as separate events.
 
 ---
 
-## 9. Error Handling
+## 9. Process and Thread Lifecycle
 
-모든 공개 API는 오류 상황을 명확히 처리한다.
+### 9.1 Initialization Order
 
-### 9.1 General
+The Game Process must initialize Guardian before creating other application threads.
 
-- 잘못된 포인터는 거부한다.
-- 잘못된 증거 ID는 거부한다.
-- 중복 증거는 중복 등록하지 않는다.
-- IPC 실패를 성공으로 처리하지 않는다.
-- 프로세스 생성 실패 시 열린 파일 디스크립터를 정리한다.
-- 스레드 생성 실패 시 Guardian 초기화를 실패 처리한다.
-- Guardian 종료 시 자원을 회수한다.
+Initialization sequence:
 
-### 9.2 Return Value Convention
+1. Game starts.
+2. A calls `guardian_start()`.
+3. C creates an IPC channel using `socketpair()`.
+4. C creates the Guardian Process using `fork()`.
+5. Parent and child close unused IPC file descriptors.
+6. Game sends `MSG_START` with the monitoring path.
+7. Guardian initializes inotify.
+8. Guardian creates the Monitor Thread using `pthread_create()`.
+9. Guardian sends `MSG_START_RESULT`.
+10. Game continues initialization after successful confirmation.
 
-| Return | Meaning |
+### 9.2 Termination Order
+
+Termination sequence:
+
+1. Game disables protected Evidence access.
+2. Game sends `MSG_SHUTDOWN`.
+3. Guardian requests Monitor Thread termination.
+4. Guardian joins the Monitor Thread using `pthread_join()`.
+5. Guardian releases inotify resources.
+6. Guardian closes its IPC file descriptor.
+7. Guardian Process terminates.
+8. Game collects the child process using `waitpid()`.
+9. Game closes remaining IPC file descriptors.
+10. Game releases Evidence and other application resources.
+
+### 9.3 Ownership
+
+| Resource | Owner |
 |---|---|
-| `0` | 성공 또는 요청 전달 성공 |
-| `1` | 신규 증거 등록 성공 또는 이벤트 수신 |
-| `0` in `evidence_is_complete()` | 증거 미완료 |
-| `-1` | 오류 |
-| `0` in `guardian_poll_event()` | 이벤트 시간 초과 |
-
-함수별 반환 규칙이 우선한다.
-
----
-
-## 10. Integration Rules
-
-### 10.1 Header Files
-
-- 공개 API는 반드시 헤더 파일에 선언한다.
-- 헤더 파일은 include guard를 사용한다.
-- 공통 구조체는 중복 정의하지 않는다.
-- 다른 모듈의 내부 구현에 의존하지 않는다.
-
-### 10.2 Source Files
-
-- `.c` 파일은 담당 모듈 내부 구현을 담당한다.
-- 다른 모듈의 `.c` 파일을 직접 include하지 않는다.
-- 전체 빌드는 프로젝트 루트의 Makefile에서 수행한다.
-
-### 10.3 API Changes
-
-공개 API를 변경해야 하는 경우:
-
-1. 변경 사유를 설명한다.
-2. 영향을 받는 모듈을 확인한다.
-3. 관련 담당자에게 변경 내용을 공유한다.
-4. 헤더와 구현을 함께 수정한다.
-5. 호출하는 모듈도 함께 테스트한다.
-
-### 10.4 Integration Test Checklist
-
-- [ ] `guardian_start()` 정상 동작
-- [ ] Guardian Process 생성 확인
-- [ ] IPC 메시지 송수신 확인
-- [ ] `evidence_register()` 정상 동작
-- [ ] 중복 증거 처리 확인
-- [ ] 필수 증거 3개 충족 여부 확인
-- [ ] 인증 거부 결과 확인
-- [ ] 인증 승인 결과 확인
-- [ ] `guardian_poll_event()` 이벤트 수신 확인
-- [ ] 파일 변경 이벤트 감지 확인
-- [ ] Guardian 로그 기록 확인
-- [ ] `guardian_stop()` 정상 동작
-- [ ] 프로세스 및 스레드 자원 정리 확인
-- [ ] 전체 프로그램 빌드 및 실행 확인
+| Game Process | A |
+| Guardian Process | C |
+| Monitor Thread | C |
+| IPC channel | C |
+| inotify resources | C |
+| Evidence registration state | B |
+| Shell access state | B |
+| Game authorization state | A |
 
 ---
 
-## 11. AI Agent Instructions
+## 10. Error Handling
 
-모든 AI 코딩 에이전트는 다음 사항을 준수한다.
+### 10.1 General Rules
 
-1. 작업 전에 `development.md`와 `interfaces.md`를 읽는다.
-2. 현재 저장소의 실제 소스 코드와 헤더 파일을 확인한다.
-3. 공통 API를 임의로 변경하지 않는다.
-4. 담당하지 않는 모듈의 내부 구현을 대신 작성하지 않는다.
-5. 필요한 기능이 다른 모듈에 있다면 공개 API를 사용한다.
-6. API가 부족하면 담당자에게 필요한 인터페이스를 제안한다.
-7. 구현 후 컴파일과 단위 테스트를 수행한다.
-8. 실제 테스트하지 않은 결과를 성공했다고 보고하지 않는다.
-9. 변경한 파일과 다른 모듈에 미치는 영향을 설명한다.
+1. Invalid pointers must be rejected.
+2. Invalid evidence IDs must be rejected.
+3. Duplicate evidence IDs must not be counted twice.
+4. IPC failures must not be treated as success.
+5. File descriptors must be closed when initialization fails.
+6. Thread creation failure must cause Guardian initialization to fail.
+7. Guardian Process termination must be detected.
+8. Guardian communication failure must disable protected Evidence access.
+9. Authorization must not be assumed before receiving a valid response.
+10. All dynamically allocated memory and system resources must be released.
 
-**이 문서의 핵심 원칙은 모듈 간 인터페이스의 일관성을 유지하여 독립 개발과 최종 통합을 보장하는 것이다.**
+### 10.2 Guardian Error Conditions
+
+Examples:
+
+- `socketpair()` failure
+- `fork()` failure
+- Guardian initialization failure
+- `pthread_create()` failure
+- `inotify_init1()` failure
+- `inotify_add_watch()` failure
+- IPC send or receive failure
+- Invalid IPC message
+- Guardian Process termination
+
+When Guardian fails, the Game Process must not grant protected Evidence access.
+
+### 10.3 Return Value Convention
+
+| Return value | Meaning |
+|---|---|
+| `0` | Success or request transmission success |
+| `1` | New evidence registration or event reception |
+| `-1` | Error |
+| `0` in `evidence_is_complete()` | Required evidence incomplete |
+| `0` in `guardian_poll_event()` | Timeout |
+
+Function-specific return rules take priority over this general table.
+
+---
+
+## 11. Integration Rules
+
+### 11.1 Header Files
+
+- Public APIs must be declared in header files.
+- All header files must use include guards.
+- Shared structures must not be defined multiple times.
+- Modules must not depend on other modules' internal implementation details.
+- Header declarations and implementation signatures must match.
+
+### 11.2 Source Files
+
+- Each `.c` file must implement its own module.
+- Other modules' `.c` files must not be included directly.
+- The project must be built using the root Makefile.
+- All modules must be compiled and linked through the project build configuration.
+
+### 11.3 API Changes
+
+When a public API must change:
+
+1. Explain the reason for the change.
+2. Identify affected modules.
+3. Discuss the change with relevant owners.
+4. Update the interface specification.
+5. Update the header and implementation together.
+6. Test all affected modules.
+7. Commit and share the change with the team.
+
+### 11.4 Integration Test Checklist
+
+- [ ] `guardian_start()` succeeds.
+- [ ] Guardian Process is created.
+- [ ] Guardian initialization response is received.
+- [ ] IPC message transmission works.
+- [ ] Evidence registration works.
+- [ ] Duplicate evidence registration is handled correctly.
+- [ ] Registration result events are received.
+- [ ] Incomplete evidence causes authorization denial.
+- [ ] Complete evidence causes authorization approval.
+- [ ] `guardian_poll_event()` handles events and timeouts.
+- [ ] File modification events are detected.
+- [ ] Guardian logs are recorded.
+- [ ] Shell Evidence access is disabled by default.
+- [ ] Shell Evidence access is enabled after authorization.
+- [ ] Shell Evidence access is disabled after denial or communication failure.
+- [ ] `guardian_stop()` terminates Guardian correctly.
+- [ ] Monitor Thread is joined.
+- [ ] Guardian Process is collected.
+- [ ] All file descriptors and resources are released.
+- [ ] Full program builds and runs successfully.
+
+---
+
+## 12. AI Agent Instructions
+
+All AI coding agents must follow these rules.
+
+1. Read `development.md` and `interfaces.md` before modifying code.
+2. Inspect the actual repository structure and current source files.
+3. Follow the assigned module ownership.
+4. Do not change public APIs without agreement.
+5. Do not implement another module's internal functionality.
+6. Use public APIs to communicate between modules.
+7. If an API is missing, propose the required interface to the responsible owner.
+8. Compile and test after implementation.
+9. Do not report untested functionality as completed.
+10. Report modified files, implemented functionality, test results, and remaining issues.
+11. Keep the implementation consistent with the shared interface specification.
+
+---
+
+## 13. Reference Documents
+
+- `docs/development.md`: Overall development direction, team responsibilities, and collaboration rules.
+- `docs/interfaces.md`: Public APIs, shared data structures, IPC, and module integration rules.
+- `docs/architecture.md`: Detailed system architecture.
+- `docs/story.md`: Story background, evidence, and incident timeline.
+
+All developers must refer to these documents during implementation.
+
+**The core principle of this specification is to maintain consistent module interfaces so that each team member can develop independently and integrate their work into one functioning system.**
 
 **End of Specification**
