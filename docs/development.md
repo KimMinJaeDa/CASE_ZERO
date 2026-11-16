@@ -380,40 +380,86 @@ Guardian은 범인을 판정하지 않는다. Evidence 접근 승인 여부만 �
 
 Repository:
 
-`https://github.com/kimminjaeda/CASE_ZERO`
+`https://github.com/KimMinJaeDa/CASE_ZERO`
 
 ### 8.1 Branch Strategy
 
-- `main`: 통합된 안정 버전
-- `feat/game-*`: A 작업
-- `feat/evidence-*`: B 작업
-- `feat/guardian-*`: C 작업
+The `main` branch is the stable, integrated version of the project.
 
-예시:
+Each member develops features in a separate branch.
+
+- `main`: Stable integrated version
+- `feat/game-integration`: A (김민재)
+- `feat/shell-evidence`: B (김도연)
+- `feat/guardian`: C (이은호)
+
+Each member should primarily work in their assigned branch.
+
+### 8.2 Development Workflow
+
+Follow this workflow when starting and completing a task.
+
+1. Switch to `main` and pull the latest changes.
+2. Switch to your assigned feature branch or create it if it does not exist.
+3. Implement and test your assigned functionality.
+4. Commit changes frequently using meaningful commit messages.
+5. Push your feature branch to GitHub.
+6. Create a Pull Request targeting `main`.
+7. Request a review from another team member.
+8. Merge only after reviewing and testing the changes.
+9. Update your local `main` after the merge.
+
+Example: Creating a feature branch for the first time.
 
 ```bash
-git switch -c feat/guardian-ipc
+git switch main
+git pull origin main
+git switch -c feat/guardian
 ```
 
-### 8.2 Commit Convention
+Example: Pushing changes.
+
+```bash
+git add .
+git commit -m "feat: implement Guardian process"
+git push -u origin feat/guardian
+```
+
+For existing branches, use `git switch <branch-name>` instead of creating the branch again.
+
+Direct commits to `main` are not allowed.
+
+### 8.3 Commit Convention
+
+Use the following prefixes for commit messages.
+
+- `feat`: New functionality
+- `fix`: Bug fix
+- `refactor`: Code restructuring
+- `docs`: Documentation changes
+- `test`: Test additions or modifications
+- `chore`: Build configuration or project maintenance
+
+Examples:
 
 ```text
-feat: Guardian process implementation
-fix: Correct IPC message handling
-refactor: Separate filesystem module
-docs: Update architecture specification
-test: Add evidence validation tests
+feat: implement Guardian process
+fix: correct IPC message handling
+refactor: separate filesystem module
+docs: update architecture specification
+test: add evidence validation tests
+chore: update Makefile
 ```
 
-### 8.3 Workflow
+### 8.4 Collaboration Rules
 
-1. 각자 자신의 브랜치에서 작업한다.
-2. 작은 기능 단위로 커밋한다.
-3. 작업 완료 후 Pull Request를 생성한다.
-4. 다른 담당자의 코드를 무단으로 수정하지 않는다.
-5. 통합 전에 최신 main을 가져온다.
-6. 통합 충돌이 발생하면 관련 담당자와 해결한다.
-7. main에는 테스트된 코드를 반영한다.
+- Each member should primarily modify their assigned modules.
+- Coordinate interface changes before implementation.
+- Do not modify shared header declarations without discussing them with the relevant members.
+- Keep commits small and focused.
+- Test the integrated program after merging.
+- Report completed work, test results, and remaining issues.
+- Resolve merge conflicts with the relevant module owner.
 
 ---
 
