@@ -1,0 +1,21 @@
+# Compiled binaries
+case01
+*.o
+*.out
+
+# Debug files
+*.log
+core
+
+# Temporary files
+*~
+*.swp
+*.swo
+
+# IDE settings
+.vscode/
+.idea/
+
+# OS files
+.DS_Store
+Thumbs.db

@@ -1,0 +1,801 @@
+#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
+#include "shell.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <ncurses.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#include <wchar.h>
+
+#define PATH_CAP 1024
+#define INPUT_CAP 2048
+#define ARG_COUNT 8
+#define HISTORY_CAP 128
+#define LINE_CAP 256
+#define DIR_ENTRY_LIMIT 4096
+
+typedef struct {
+    char rows[HISTORY_CAP][LINE_CAP];
+    size_t first;
+    size_t count;
+    bool dropped_oldest;
+} History;
+
+typedef struct {
+    char values[ARG_COUNT][PATH_CAP];
+    size_t count;
+} Arguments;
+
+static void history_push(History *history, const char *text, size_t length)
+{
+    if (length >= LINE_CAP) length = LINE_CAP - 1;
+    size_t slot;
+    if (history->count < HISTORY_CAP) {
+        slot = (history->first + history->count) % HISTORY_CAP;
+        ++history->count;
+    } else {
+        slot = history->first;
+        history->first = (history->first + 1) % HISTORY_CAP;
+        history->dropped_oldest = true;
+    }
+    memcpy(history->rows[slot], text, length);
+    history->rows[slot][length] = '\0';
+}
+
+/* Return the largest valid multibyte prefix no longer than length. */
+static size_t utf8_prefix(const char *text, size_t length)
+{
+    mbstate_t state = {0};
+    size_t offset = 0;
+    while (offset < length) {
+        wchar_t wc;
+        size_t consumed = mbrtowc(&wc, text + offset, length - offset, &state);
+        if (consumed == (size_t)-2) break;
+        if (consumed == (size_t)-1) {
+            memset(&state, 0, sizeof(state));
+            ++offset;
+        } else {
+            offset += consumed ? consumed : 1;
+        }
+    }
+    return offset;
+}
+
+static void history_add_text(History *history, const char *text)
+{
+    char line[LINE_CAP];
+    size_t used = 0;
+    for (const char *p = text; *p; ++p) {
+        if (*p == '\n') {
+            history_push(history, line, used);
+            used = 0;
+            continue;
+        }
+        if (*p == '\r') continue;
+        if ((unsigned char)*p < 0x20 && *p != '\t') {
+            if (used + 1 >= sizeof(line)) {
+                size_t split = utf8_prefix(line, used);
+                if (!split) split = used;
+                history_push(history, line, split);
+                memmove(line, line + split, used - split);
+                used -= split;
+            }
+            line[used++] = '?';
+        } else if (*p == '\t') {
+            for (int i = 0; i < 4; ++i) {
+                if (used + 1 >= sizeof(line)) {
+                    size_t split = utf8_prefix(line, used);
+                    if (!split) split = used;
+                    history_push(history, line, split);
+                    memmove(line, line + split, used - split);
+                    used -= split;
+                }
+                line[used++] = ' ';
+            }
+        } else {
+            if (used + 1 >= sizeof(line)) {
+                size_t split = utf8_prefix(line, used);
+                if (!split) split = used;
+                history_push(history, line, split);
+                memmove(line, line + split, used - split);
+                used -= split;
+            }
+            line[used++] = *p;
+        }
+    }
+    if (used) history_push(history, line, used);
+}
+
+static void history_add(History *history, const char *text)
+{
+    history_add_text(history, text);
+}
+
+static void history_printf(History *history, const char *format, ...)
+{
+    char buffer[PATH_CAP + 512];
+    va_list args;
+    va_start(args, format);
+    int result = vsnprintf(buffer, sizeof(buffer), format, args);
+    va_end(args);
+    if (result < 0) {
+        history_add(history, "output formatting error");
+        return;
+    }
+    history_add_text(history, buffer);
+}
+
+static bool normalize_path(const char *cwd, const char *input, char *out, size_t out_size)
+{
+    char combined[PATH_CAP * 2];
+    int written;
+    if (input[0] == '/')
+        written = snprintf(combined, sizeof(combined), "%s", input);
+    else
+        written = snprintf(combined, sizeof(combined), "%s%s%s", cwd,
+                           cwd[0] && input[0] ? "/" : "", input);
+    if (written < 0 || (size_t)written >= sizeof(combined)) {
+        errno = ENAMETOOLONG;
+        return false;
+    }
+
+    out[0] = '\0';
+    char *save = NULL;
+    for (char *part = strtok_r(combined, "/", &save); part;
+         part = strtok_r(NULL, "/", &save)) {
+        if (strcmp(part, ".") == 0 || part[0] == '\0') continue;
+        if (strcmp(part, "..") == 0) {
+            char *last = strrchr(out, '/');
+            if (last) *last = '\0';
+            else out[0] = '\0';
+            continue;
+        }
+#ifdef NAME_MAX
+        if (strlen(part) > NAME_MAX) {
+            errno = ENAMETOOLONG;
+            return false;
+        }
+#endif
+        size_t used = strlen(out);
+        size_t need = strlen(part) + (used ? 1 : 0);
+        if (used + need + 1 > out_size) {
+            errno = ENAMETOOLONG;
+            return false;
+        }
+        if (used) strcat(out, "/");
+        strcat(out, part);
+    }
+    return true;
+}
+
+/* Resolve each component from the pinned case root without following symlinks. */
+static int open_directory_beneath(int root_fd, const char *relative_path)
+{
+    int current = dup(root_fd);
+    if (current < 0) return -1;
+    if (!relative_path[0]) return current;
+
+    char path[PATH_CAP];
+    int written = snprintf(path, sizeof(path), "%s", relative_path);
+    if (written < 0 || (size_t)written >= sizeof(path)) {
+        close(current);
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    char *save = NULL;
+    for (char *part = strtok_r(path, "/", &save); part;
+         part = strtok_r(NULL, "/", &save)) {
+        int next = openat(current, part,
+                          O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int saved_errno = errno;
+        close(current);
+        if (next < 0) {
+            errno = saved_errno;
+            return -1;
+        }
+        current = next;
+    }
+    return current;
+}
+
+/* Open the configured case root component by component, rejecting symlinks. */
+static int open_case_root(const char *path)
+{
+    int current = path[0] == '/' ? open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+                                 : open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (current < 0) return -1;
+    char copy[PATH_CAP];
+    int written = snprintf(copy, sizeof(copy), "%s", path);
+    if (written < 0 || (size_t)written >= sizeof(copy)) {
+        close(current);
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    char *save = NULL;
+    for (char *part = strtok_r(copy, "/", &save); part;
+         part = strtok_r(NULL, "/", &save)) {
+        if (!strcmp(part, ".")) continue;
+        if (!strcmp(part, "..")) {
+            close(current);
+            errno = EPERM;
+            return -1;
+        }
+        int next = openat(current, part,
+                          O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int saved_errno = errno;
+        close(current);
+        if (next < 0) {
+            errno = saved_errno;
+            return -1;
+        }
+        current = next;
+    }
+    return current;
+}
+
+static void print_error(History *history, const char *operation, const char *path)
+{
+    int saved_errno = errno;
+    history_printf(history, "%s: %s: %s", operation, path, strerror(saved_errno));
+}
+
+static int compare_names(const void *left, const void *right)
+{
+    const char *const *a = left;
+    const char *const *b = right;
+    return strcasecmp(*a, *b);
+}
+
+static void list_directory(int root_fd, const char *cwd, const char *requested,
+                           bool show_hidden, History *history)
+{
+    char normalized[PATH_CAP];
+    if (!normalize_path(cwd, requested, normalized, sizeof(normalized))) {
+        print_error(history, "ls", requested);
+        return;
+    }
+    int fd = open_directory_beneath(root_fd, normalized);
+    if (fd < 0) {
+        print_error(history, "ls", requested[0] ? requested : ".");
+        return;
+    }
+    int scan_fd = dup(fd);
+    DIR *dir = scan_fd >= 0 ? fdopendir(scan_fd) : NULL;
+    if (!dir) {
+        int saved_errno = errno;
+        if (scan_fd >= 0) close(scan_fd);
+        close(fd);
+        errno = saved_errno;
+        print_error(history, "ls", requested[0] ? requested : ".");
+        return;
+    }
+
+    char **names = NULL;
+    size_t count = 0, capacity = 0;
+    bool limited = false, allocation_failed = false;
+    struct dirent *entry;
+    int scan_error = 0;
+    for (;;) {
+        errno = 0;
+        entry = readdir(dir);
+        if (!entry) {
+            scan_error = errno;
+            break;
+        }
+        if (!show_hidden && entry->d_name[0] == '.') continue;
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
+        if (count == DIR_ENTRY_LIMIT) {
+            limited = true;
+            break;
+        }
+        if (count == capacity) {
+            size_t next_capacity = capacity ? capacity * 2 : 16;
+            char **next = realloc(names, next_capacity * sizeof(*names));
+            if (!next) {
+                allocation_failed = true;
+                break;
+            }
+            names = next;
+            capacity = next_capacity;
+        }
+        names[count] = strdup(entry->d_name);
+        if (!names[count]) {
+            allocation_failed = true;
+            break;
+        }
+        ++count;
+    }
+    closedir(dir);
+    if (count > 1) qsort(names, count, sizeof(*names), compare_names);
+
+    if (count == 0) history_add(history, "(empty)");
+    for (size_t i = 0; i < count; ++i) {
+        struct stat st;
+        bool is_dir = fstatat(fd, names[i], &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(st.st_mode);
+        history_printf(history, "%s%s", names[i], is_dir ? "/" : "");
+        free(names[i]);
+    }
+    free(names);
+    close(fd);
+    if (scan_error) {
+        errno = scan_error;
+        print_error(history, "ls", requested[0] ? requested : ".");
+    }
+    if (limited) history_add(history, "ls: listing limited to 4096 entries");
+    if (allocation_failed) history_add(history, "ls: memory limit reached; listing is partial");
+}
+
+static bool change_directory(int root_fd, char *cwd, const char *requested, History *history)
+{
+    char normalized[PATH_CAP];
+    const char *path = requested[0] ? requested : "/";
+    if (!normalize_path(cwd, path, normalized, sizeof(normalized))) {
+        print_error(history, "cd", path);
+        return false;
+    }
+    int fd = open_directory_beneath(root_fd, normalized);
+    if (fd < 0) {
+        print_error(history, "cd", path);
+        return false;
+    }
+    close(fd);
+    memcpy(cwd, normalized, strlen(normalized) + 1);
+    return true;
+}
+
+static int open_parent_for_path(int root_fd, const char *cwd, const char *requested,
+                                char *normalized, const char **basename)
+{
+    if (!normalize_path(cwd, requested, normalized, PATH_CAP)) return -1;
+    if (!normalized[0]) {
+        *basename = ".";
+        return dup(root_fd);
+    }
+    char *slash = strrchr(normalized, '/');
+    if (!slash) {
+        *basename = normalized;
+        return dup(root_fd);
+    }
+    *slash = '\0';
+    *basename = slash + 1;
+    return open_directory_beneath(root_fd, normalized);
+}
+
+static void cat_file(int root_fd, const char *cwd, const char *requested, History *history)
+{
+    if (!requested[0]) {
+        history_add(history, "usage: cat FILE");
+        return;
+    }
+    char normalized[PATH_CAP];
+    const char *filename;
+    int parent_fd = open_parent_for_path(root_fd, cwd, requested, normalized, &filename);
+    if (parent_fd < 0) {
+        print_error(history, "cat", requested);
+        return;
+    }
+    int fd = openat(parent_fd, filename,
+                    O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    int saved_errno = errno;
+    close(parent_fd);
+    if (fd < 0) {
+        errno = saved_errno;
+        print_error(history, "cat", requested);
+        return;
+    }
+    struct stat st;
+    if (fstat(fd, &st) < 0) {
+        saved_errno = errno;
+        close(fd);
+        errno = saved_errno;
+        print_error(history, "cat", requested);
+        return;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        close(fd);
+        history_add(history, "cat: target is not a regular file");
+        return;
+    }
+
+    char chunk[4096];
+    char line[LINE_CAP];
+    size_t used = 0;
+    bool failed = false;
+    for (;;) {
+        ssize_t amount = read(fd, chunk, sizeof(chunk));
+        if (amount == 0) break;
+        if (amount < 0) {
+            if (errno == EINTR) continue;
+            saved_errno = errno;
+            failed = true;
+            break;
+        }
+        for (ssize_t i = 0; i < amount; ++i) {
+            unsigned char ch = (unsigned char)chunk[i];
+            if (ch == '\n') {
+                history_push(history, line, used);
+                used = 0;
+                continue;
+            }
+            if (ch == '\r') continue;
+            if ((ch < 0x20 && ch != '\t') || ch == 0x7f) ch = '?';
+            if (ch == '\t') ch = ' ';
+            if (used + 1 >= sizeof(line)) {
+                size_t split = utf8_prefix(line, used);
+                if (!split) split = used;
+                history_push(history, line, split);
+                memmove(line, line + split, used - split);
+                used -= split;
+            }
+            line[used++] = (char)ch;
+        }
+    }
+    if (used) history_push(history, line, used);
+    if (close(fd) < 0 && !failed) {
+        saved_errno = errno;
+        failed = true;
+    }
+    if (failed) {
+        errno = saved_errno;
+        print_error(history, "cat", requested);
+    }
+}
+
+static const char *file_kind(mode_t mode)
+{
+    if (S_ISREG(mode)) return "regular file";
+    if (S_ISDIR(mode)) return "directory";
+    if (S_ISLNK(mode)) return "symbolic link (not followed)";
+    if (S_ISCHR(mode)) return "character device";
+    if (S_ISBLK(mode)) return "block device";
+    if (S_ISFIFO(mode)) return "FIFO";
+    if (S_ISSOCK(mode)) return "socket";
+    return "unknown";
+}
+
+static void permission_string(mode_t mode, char out[11])
+{
+    out[0] = S_ISDIR(mode) ? 'd' : S_ISLNK(mode) ? 'l' : '-';
+    out[1] = mode & S_IRUSR ? 'r' : '-';
+    out[2] = mode & S_IWUSR ? 'w' : '-';
+    out[3] = mode & S_IXUSR ? 'x' : '-';
+    out[4] = mode & S_IRGRP ? 'r' : '-';
+    out[5] = mode & S_IWGRP ? 'w' : '-';
+    out[6] = mode & S_IXGRP ? 'x' : '-';
+    out[7] = mode & S_IROTH ? 'r' : '-';
+    out[8] = mode & S_IWOTH ? 'w' : '-';
+    out[9] = mode & S_IXOTH ? 'x' : '-';
+    out[10] = '\0';
+}
+
+static void format_time_value(time_t value, char out[32])
+{
+    struct tm tm_value;
+    if (!localtime_r(&value, &tm_value) ||
+        !strftime(out, 32, "%Y-%m-%d %H:%M:%S", &tm_value))
+        snprintf(out, 32, "unavailable");
+}
+
+static void stat_file(int root_fd, const char *cwd, const char *requested, History *history)
+{
+    if (!requested[0]) {
+        history_add(history, "usage: stat FILE");
+        return;
+    }
+    char normalized[PATH_CAP];
+    const char *filename;
+    int parent_fd = open_parent_for_path(root_fd, cwd, requested, normalized, &filename);
+    if (parent_fd < 0) {
+        print_error(history, "stat", requested);
+        return;
+    }
+    struct stat st;
+    int result = fstatat(parent_fd, filename, &st, AT_SYMLINK_NOFOLLOW);
+    int saved_errno = errno;
+    close(parent_fd);
+    if (result < 0) {
+        errno = saved_errno;
+        print_error(history, "stat", requested);
+        return;
+    }
+    char permissions[11], accessed[32], modified[32], changed[32];
+    permission_string(st.st_mode, permissions);
+    format_time_value(st.st_atime, accessed);
+    format_time_value(st.st_mtime, modified);
+    format_time_value(st.st_ctime, changed);
+    history_printf(history, "File: %s", requested);
+    history_printf(history, "Type: %s", file_kind(st.st_mode));
+    history_printf(history, "Size: %lld bytes", (long long)st.st_size);
+    history_printf(history, "Access: %s (%04o)", permissions,
+                   (unsigned int)(st.st_mode & 07777));
+    history_printf(history, "Owner: UID %lu / GID %lu",
+                   (unsigned long)st.st_uid, (unsigned long)st.st_gid);
+    history_printf(history, "Access time: %s", accessed);
+    history_printf(history, "Modify time: %s", modified);
+    history_printf(history, "Change time: %s", changed);
+}
+
+static bool parse_arguments(const char *input, Arguments *args, const char **error)
+{
+    memset(args, 0, sizeof(*args));
+    *error = NULL;
+    char quote = '\0';
+    bool escaped = false, started = false;
+    size_t length = 0;
+    for (const char *p = input; ; ++p) {
+        char ch = *p;
+        if (escaped) {
+            if (!ch) {
+                *error = "trailing escape";
+                return false;
+            }
+            escaped = false;
+        } else if (ch == '\\' && quote != '\'') {
+            if (!started && args->count >= ARG_COUNT) {
+                *error = "too many arguments";
+                return false;
+            }
+            escaped = true;
+            started = true;
+            continue;
+        } else if (quote) {
+            if (ch == quote) {
+                quote = '\0';
+                continue;
+            }
+            if (!ch) {
+                *error = "unclosed quote";
+                return false;
+            }
+        } else if (ch == '\'' || ch == '"') {
+            if (!started && args->count >= ARG_COUNT) {
+                *error = "too many arguments";
+                return false;
+            }
+            quote = ch;
+            started = true;
+            continue;
+        } else if (!ch || ch == ' ' || ch == '\t') {
+            if (started) {
+                args->values[args->count][length] = '\0';
+                ++args->count;
+                length = 0;
+                started = false;
+                if (args->count == ARG_COUNT && ch && strspn(p, " \t") < strlen(p)) {
+                    *error = "too many arguments";
+                    return false;
+                }
+            }
+            if (!ch) return true;
+            continue;
+        }
+
+        if (!started) {
+            if (args->count >= ARG_COUNT) {
+                *error = "too many arguments";
+                return false;
+            }
+            started = true;
+        }
+        if (length + 1 >= PATH_CAP) {
+            *error = "argument is too long";
+            return false;
+        }
+        args->values[args->count][length++] = ch;
+    }
+}
+
+static void render_history_line(int y, const char *text, size_t bytes)
+{
+    char segment[LINE_CAP];
+    size_t amount = bytes < sizeof(segment) - 1 ? bytes : sizeof(segment) - 1;
+    memcpy(segment, text, amount);
+    segment[amount] = '\0';
+    mvaddnstr(y, 3, segment, (int)amount);
+}
+
+static size_t segment_bytes(const char *text, size_t remaining, int max_columns)
+{
+    mbstate_t state = {0};
+    size_t offset = 0;
+    int columns = 0;
+    while (offset < remaining) {
+        wchar_t wc;
+        size_t consumed = mbrtowc(&wc, text + offset, remaining - offset, &state);
+        int char_width;
+        if (consumed == (size_t)-1 || consumed == (size_t)-2) {
+            memset(&state, 0, sizeof(state));
+            consumed = 1;
+            char_width = 1;
+        } else {
+            if (!consumed) consumed = 1;
+            char_width = wcwidth(wc);
+            if (char_width < 0) char_width = 1;
+        }
+        if (columns + char_width > max_columns && offset) break;
+        columns += char_width;
+        offset += consumed;
+        if (columns >= max_columns) break;
+    }
+    return offset ? offset : remaining;
+}
+
+static size_t wrapped_row_count(const char *text, int width)
+{
+    size_t length = strlen(text), count = 0, offset = 0;
+    if (!length) return 1;
+    while (offset < length) {
+        size_t bytes = segment_bytes(text + offset, length - offset, width);
+        offset += bytes;
+        ++count;
+    }
+    return count;
+}
+
+static void render_shell(const char *cwd, const History *history)
+{
+    erase();
+    if (LINES < 20 || COLS < 80) {
+        mvaddstr(0, 0, "Terminal too small. Resize to at least 80x20; Esc returns home.");
+        refresh();
+        return;
+    }
+    mvaddstr(0, 2, "CASE 01  |  investigator@jy-pc");
+    mvhline(1, 2, '-', COLS - 4);
+    if (history->dropped_oldest)
+        mvaddstr(2, 3, "[older output removed: history limit reached]");
+    int available = LINES - 6;
+    int width = COLS - 6;
+    size_t total_rows = 0;
+    for (size_t i = 0; i < history->count; ++i)
+        total_rows += wrapped_row_count(history->rows[(history->first + i) % HISTORY_CAP], width);
+    size_t skip = total_rows > (size_t)available ? total_rows - (size_t)available : 0;
+    int row = 3;
+    for (size_t i = 0; i < history->count && row < LINES - 3; ++i) {
+        const char *text = history->rows[(history->first + i) % HISTORY_CAP];
+        size_t length = strlen(text), offset = 0;
+        if (!length) {
+            if (skip) --skip;
+            else render_history_line(row++, "", 0);
+            continue;
+        }
+        while (offset < length && row < LINES - 3) {
+            size_t bytes = segment_bytes(text + offset, length - offset, width);
+            if (skip) --skip;
+            else render_history_line(row++, text + offset, bytes);
+            offset += bytes;
+        }
+    }
+    mvhline(LINES - 3, 2, '-', COLS - 4);
+    if (cwd[0]) mvprintw(LINES - 2, 3, "investigator@jy-pc:~/%s$ ", cwd);
+    else mvaddstr(LINES - 2, 3, "investigator@jy-pc:~$ ");
+    mvaddstr(LINES - 1, 3, "help: commands   |   exit: return to house");
+    refresh();
+}
+
+static bool require_count(const Arguments *args, size_t minimum, size_t maximum,
+                          const char *usage, History *history)
+{
+    if (args->count >= minimum && args->count <= maximum) return true;
+    history_printf(history, "usage: %s", usage);
+    return false;
+}
+
+static bool execute_command(int root_fd, char *cwd, const char *input, History *history)
+{
+    char prompt[INPUT_CAP + PATH_CAP + 8];
+    if (cwd[0]) snprintf(prompt, sizeof(prompt), "~/%s$ %s", cwd, input);
+    else snprintf(prompt, sizeof(prompt), "~$ %s", input);
+    history_add(history, prompt);
+
+    Arguments args;
+    const char *parse_error;
+    if (!parse_arguments(input, &args, &parse_error)) {
+        history_printf(history, "parse: %s", parse_error);
+        return true;
+    }
+    if (!args.count) return true;
+    const char *command = args.values[0];
+
+    if (strcmp(command, "help") == 0) {
+        if (!require_count(&args, 1, 1, "help", history)) return true;
+        history_add(history, "ls [-a] [DIR]  cd [DIR]  pwd  cat FILE  stat FILE");
+        history_add(history, "clear  help  exit  |  quote paths with 'single' or \"double\" quotes");
+    } else if (strcmp(command, "pwd") == 0) {
+        if (!require_count(&args, 1, 1, "pwd", history)) return true;
+        history_printf(history, "/%s", cwd);
+    } else if (strcmp(command, "ls") == 0) {
+        if (!require_count(&args, 1, 3, "ls [-a] [DIR]", history)) return true;
+        bool hidden = false;
+        const char *path = "";
+        if (args.count == 2) {
+            if (args.values[1][0] == '-') {
+                if (strcmp(args.values[1], "-a") && strcmp(args.values[1], "-la") &&
+                    strcmp(args.values[1], "-al")) {
+                    history_printf(history, "ls: unknown option: %s", args.values[1]);
+                    return true;
+                }
+                hidden = true;
+            } else path = args.values[1];
+        } else if (args.count == 3) {
+            if (strcmp(args.values[1], "-a") && strcmp(args.values[1], "-la") &&
+                strcmp(args.values[1], "-al")) {
+                history_printf(history, "ls: unknown option: %s", args.values[1]);
+                return true;
+            }
+            hidden = true;
+            path = args.values[2];
+        }
+        list_directory(root_fd, cwd, path, hidden, history);
+    } else if (strcmp(command, "cd") == 0) {
+        if (!require_count(&args, 1, 2, "cd [DIR]", history)) return true;
+        change_directory(root_fd, cwd, args.count == 2 ? args.values[1] : "", history);
+    } else if (strcmp(command, "cat") == 0) {
+        if (!require_count(&args, 2, 2, "cat FILE", history)) return true;
+        cat_file(root_fd, cwd, args.values[1], history);
+    } else if (strcmp(command, "stat") == 0) {
+        if (!require_count(&args, 2, 2, "stat FILE", history)) return true;
+        stat_file(root_fd, cwd, args.values[1], history);
+    } else if (strcmp(command, "clear") == 0) {
+        if (!require_count(&args, 1, 1, "clear", history)) return true;
+        history->first = 0;
+        history->count = 0;
+        history->dropped_oldest = false;
+    } else if (strcmp(command, "exit") == 0) {
+        if (!require_count(&args, 1, 1, "exit", history)) return true;
+        return false;
+    } else {
+        history_printf(history, "%s: command not found (try help)", command);
+    }
+    return true;
+}
+
+int shell_run(const char *case_directory)
+{
+    int root_fd = open_case_root(case_directory);
+    if (root_fd < 0) return -1;
+    int shell_root = dup(root_fd);
+    close(root_fd);
+    if (shell_root < 0) return -1;
+
+    History history = {0};
+    char cwd[PATH_CAP] = "";
+    history_add(&history, "Connected to the case computer.");
+    history_add(&history, "Try 'ls -a' to inspect hidden files.");
+
+    char input[INPUT_CAP];
+    bool running = true;
+    while (running) {
+        render_shell(cwd, &history);
+        if (LINES < 20 || COLS < 80) {
+            int key = getch();
+            if (key == 27) break;
+            continue;
+        }
+        size_t prompt_col = cwd[0]
+            ? 3 + strlen("investigator@jy-pc:~/") + strlen(cwd) + 2
+            : 3 + strlen("investigator@jy-pc:~$ ");
+        move(LINES - 2, (int)prompt_col);
+        input[0] = '\0';
+        echo();
+        curs_set(1);
+        int result = getnstr(input, (int)sizeof(input) - 1);
+        noecho();
+        curs_set(0);
+        if (result == ERR) continue;
+        running = execute_command(shell_root, cwd, input, &history);
+    }
+    close(shell_root);
+    return 0;
+}
