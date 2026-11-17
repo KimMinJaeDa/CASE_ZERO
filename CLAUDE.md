@@ -88,6 +88,26 @@ For non-trivial tasks:
 
 Do not start implementation merely because a requirement can be inferred.
 
+### User Instruction Priority
+
+The user's latest explicit instruction takes precedence over
+previously approved story, gameplay, and design decisions.
+
+Previously established requirements are not immutable.
+The user may revise, replace, or remove them at any time.
+
+When the user explicitly requests a change:
+1. Identify affected story, gameplay, and code elements.
+2. Explain potential inconsistencies or side effects.
+3. Ask for clarification only when necessary.
+4. Implement the latest approved decision.
+
+Do not reject a user-requested creative change merely because
+it conflicts with existing project documentation.
+
+However, changes affecting shared APIs or another member's
+module must still follow the coordination rules.
+
 ## 4. Story and Narrative
 
 ### Main Characters
