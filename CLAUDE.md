@@ -126,23 +126,30 @@ The incident concerns the leakage of 120,000 customer records and the company's 
 - Guardian protects evidence and controls access; it does not identify the culprit.
 - The player must investigate and interpret evidence independently.
 
-Detailed story and timeline documentation is intended to be maintained in `docs/story.md`.
+`docs/story.md` is the authoritative story and gameplay design document.
+It covers characters, motives, the timeline, the 7-step deduction, evidence,
+the house, A's investigation rules, the final note, suspect selection, and endings.
 
-IMPORTANT:
-`docs/story.md` does not currently exist.
-Do not invent a replacement timeline or create this document without user approval.
-
-Use only approved story information when implementing narrative-related features.
+- Read it before implementing any narrative or gameplay feature.
+- Items marked [미정] or [제안] in story.md are not decided. Ask the user. (Since T1, the earlier "사용자 검토 대기" design items are part of the official baseline. Remaining open items are in interfaces.md §15.)
+- Never change story, characters, timeline, evidence, or gameplay rules without user approval.
+- The 2026-11-02 meeting notes (not in the repository) are an early draft. They rank below story.md.
 
 ## 5. System Architecture
 
 ### Process and Thread Structure
 - The Game Process and Guardian Process are separate processes.
-- Guardian creates its Monitor Thread using pthread.
-- The Monitor Thread monitors filesystem changes using inotify.
-- The Monitor Thread sends detected events to the Guardian IPC Handler through an internal pipe.
-- The Monitor Thread must never write directly to the Game Process socket.
-- `fork()` must happen before the Game Process creates other threads.
+- Guardian creates its Monitor Thread (the Guardian Monitor Thread, C) using pthread, inside the Guardian Process.
+- The Guardian Monitor Thread monitors filesystem changes using inotify (C-13 to C-19).
+- The Guardian Monitor Thread sends detected events to the Guardian IPC Handler through an internal pipe.
+- The Guardian Monitor Thread must never write directly to the Game Process socket.
+- A owns A-22 to A-26: the **Game Monitor Thread** in the Game Process (T2, 2026-11-19; not transferred to C).
+  - A-23: it receives Guardian's results and replies through `guardian_poll_event()`.
+  - A-24: it shares state with the main thread under a mutex and condition variable.
+  - A-25, A-26: stop request, then `pthread_join()`.
+  - It never calls curses, Shell, or Evidence functions.
+  - While it runs, it is the only caller of `guardian_*`, except `guardian_start()` and `guardian_stop()` (interfaces.md §10.7).
+- `fork()` (inside `guardian_start()`) happens before any thread exists. The Game Monitor Thread is created afterwards, with signals blocked.
 
 ### Evidence System
 
@@ -156,21 +163,28 @@ Required evidence:
 
 Rules:
 - Opening or reading a file does not automatically register it as evidence.
-- Evidence must be explicitly registered after inspection and validation.
+- Evidence must be explicitly registered after inspection and validation, through the Shell registration command. Any file may be tried. A non-evidence file prints "다른 증거를 등록해 주세요." with no penalty.
+- B records an ID locally only after Guardian accepted it (interfaces.md §9). If the local record fails after acceptance, the same command can be retried, and Guardian does not count the ID twice. A Guardian communication failure makes Guardian unavailable for the session.
+- The required list is `src/evidence/evidence_policy.h` (owned by B, included by C).
 - Guardian approves Evidence access only when all three required evidence IDs have been registered.
 - Guardian does not determine or announce the culprit.
+- E-01 is B's story data (the Guardian log from 2026-11-13). C's runtime Guardian log is never evidence and is not visible in the Shell.
 
 ### Guardian
 Guardian controls access to protected evidence and monitors relevant filesystem activity.
 
 ### Shell
-Evidence access is disabled by default.
+Evidence access is disabled at process start. It persists across `shell_run()` calls
+and changes only when A calls `shell_set_evidence_access()`.
+A fatal Guardian condition revokes it for the rest of the session.
+`ps`, `kill`, `accuse`, and any unlock command are not Shell commands.
 
 The following commands must respect the Evidence access setting:
 - ls
 - cd
 - cat
 - stat
+- the registration command
 
 The Game Process must enable or disable Evidence access through the approved Shell API.
 
@@ -178,7 +192,8 @@ The Game Process must enable or disable Evidence access through the approved She
 
 `docs/interfaces.md` is the authoritative interface specification.
 
-The current approved version is v2.0.
+The current version is v3.0 r3 with the T2 amendment. The user adopted it as the official development baseline on 2026-11-19 (T1), with no separate team approval step. It replaces v2.0. `docs/development.md` is the matching development and test baseline.
+Section 2 of interfaces.md is the only place where headers, structures, enums, and constants are defined.
 
 Read it before implementing or integrating Guardian, Evidence, or Shell functionality.
 
@@ -186,6 +201,7 @@ Read it before implementing or integrating Guardian, Evidence, or Shell function
 - guardian_start()
 - guardian_submit_evidence()
 - guardian_request_unlock()
+- guardian_request_log()
 - guardian_poll_event()
 - guardian_stop()
 
@@ -196,50 +212,64 @@ Important:
 - Actual processing results must be received asynchronously through `guardian_poll_event()`.
 
 ### Evidence API
-- evidence_init()
-- evidence_register()
-- evidence_is_complete()
-- evidence_cleanup()
+- evidence_init(), evidence_cleanup(): called by A
+- evidence_register(): called only by B's Shell, after Guardian accepted the ID
+- evidence_is_registered(), evidence_is_complete(): A and the Shell
 
 `evidence_register()`:
 - 1: Newly registered
 - 0: Already registered
 - -1: Error
 
+### Filesystem API
+- filesystem_prepare_case(): A calls it once, before `guardian_start()`. It sets story mtimes. The Shell shows times in KST (epoch + 9 h, then `gmtime_r`), never by changing TZ.
+
 ### Shell API
-- shell_run()
-- shell_set_evidence_access()
+- shell_run(case_directory, hooks): returns `enum ShellExit` (ERROR, NORMAL, NOTE_CLOSED, QUIT)
+- shell_set_evidence_access(): A is the only caller
+- ShellHooks (`submit_evidence`, `request_unlock`, `quit_requested`): implemented by A and called by the Shell. `submit_evidence` and `request_unlock` return `enum ShellHookResult` and write a message into the Shell's buffer (interfaces.md §6.6). `quit_requested` returns nonzero to quit. A must not draw on screen inside hooks. B prints the message. A keeps at most one Guardian request outstanding and queues other events (§10).
+- Evidence unlock is **automatic** (decided 2026-11-19). The Shell calls `request_unlock` once, right after the local commit of the third Guardian-accepted ID makes `evidence_is_complete()` become 1. There is no unlock command. Access opens only after Guardian's `UNLOCK_RESULT` approval (interfaces.md §6.4).
 
 Evidence access must remain disabled by default.
 
+### A Game Decisions (2026-11-19)
+- A-09 `INVESTIGATION` is the investigation-notebook (evidence list, A-13) screen state, not the house investigation-message state.
+- A-13 is opened from `HOME` with a shortcut key. The key and the way the screen closes are undecided; do not choose them without the user. There is no Shell command for it.
+- The C-32 runtime Guardian log query stays, but only for development and demonstration. It is not a player-facing feature. The access method is chosen at implementation; do not add game features or interfaces for it.
+- A-internal constants: `GAME_GUARDIAN_REPLY_TIMEOUT_MS` = 3000, `GAME_EVENT_QUEUE_CAP` = 32.
+
 ### IPC
+- `ipc.h` / `GuardianMessage` are private to C. A and B must not include `ipc.h`.
 - Communication uses SOCK_SEQPACKET.
 - Validate received message size against sizeof(GuardianMessage).
 - Reject truncated messages using MSG_TRUNC.
 - Follow the message definitions and ownership rules in interfaces.md.
 
-### Monitor Thread
-- Sends monitoring events through an internal pipe.
-- The Guardian IPC Handler forwards events to the Game Process.
+### Monitor Threads
+- Guardian Monitor Thread (C, Guardian Process): sends monitoring events through an internal pipe. The Guardian IPC Handler forwards them to the Game Process.
+- Game Monitor Thread (A, Game Process, A-22 to A-26): receives them with `guardian_poll_event()` and hands them to the main thread.
 - Do not bypass this architecture.
 
 Do not independently redefine any API or IPC message format.
 
 ## 7. Known Integration Issues
 
-The following discrepancies were identified during repository inspection.
+Headers in the repository predate v3.0. After the user approves v3.0, each owner rewrites their own headers exactly as in interfaces.md §2.
+These are known issues, not permission to modify files outside A's responsibility.
 
-They are known issues, not permission to modify files outside A's responsibility.
-
-| File | Known discrepancy | Owner |
+| File | Difference from interfaces.md v3.0 §2 | Owner |
 |---|---|---|
-| src/shell/shell.h | Missing shell_set_evidence_access() declaration | B |
-| src/guardian/guardian.h | Missing GUARDIAN_EVENT_REGISTER_RESULT | C |
-| src/guardian/ipc.h | Missing value field and message definitions from v2.0 | C |
+| src/shell/shell.h | Missing `ShellExit`, `ShellHookResult`, `ShellHooks`, the 2-argument `shell_run`, `shell_set_evidence_access` | B |
+| src/evidence/evidence.h | Missing `evidence_is_registered`, `#include "evidence_policy.h"` | B |
+| src/evidence/evidence_policy.h | Does not exist | B |
+| src/filesystem/filesystem.h | Does not exist | B |
+| src/guardian/guardian.h | Missing `evidence_id` field, REGISTER_RESULT and LOG events, named enums, `guardian_request_log` | C |
+| src/guardian/ipc.h | Pre-v2.0 numbering (`MSG_REGISTER_EVIDENCE = 2`, …); missing `value` field and MSG 10–12. Must be replaced. | C |
 
-Additional status:
-- Makefile currently builds main.c and shell.c only.
-- main.c does not yet integrate Evidence or Guardian APIs.
+Additional status (2026-11-19):
+- Makefile builds main.c, game.c, and shell.c. game.c/game.h and the Makefile change are uncommitted A work.
+- main.c/game.c do not yet integrate the Filesystem, Evidence, or Guardian APIs.
+- src/shell/shell.c formats `stat` times with `localtime_r()` (host TZ). v3.0 requires KST (B).
 
 When integration requires these changes, report the issue and coordinate with the responsible member.
 
@@ -304,10 +334,22 @@ Never report untested functionality as verified.
 When information conflicts, use this priority:
 
 1. Explicit decisions approved by the user
-2. `docs/interfaces.md` for module interfaces and system integration
-3. Approved project documentation
-4. Existing source code
-5. Claude's assumptions
+2. `docs/story.md` for story and gameplay rules
+3. `docs/interfaces.md` for module contracts (headers, functions, IPC, ownership)
+4. `docs/development.md` for work items, order, and tests
+5. Existing source code
+6. The 2026-11-02 meeting notes (early draft, outside the repository)
+7. Claude's assumptions
+
+If interfaces.md contradicts a story or gameplay rule in story.md, report it.
+The interface must then be corrected, not the story.
+
+Document roles:
+- `docs/story.md`: story and gameplay rules
+- `docs/interfaces.md`: functions, structures, IPC, inter-module contracts
+- `docs/development.md`: development order, team work items, test plan
+- `CLAUDE.md`: rules AI agents must follow and document priority
+- `docs/architecture.md`: referenced but not yet written
 
 Do not resolve conflicts by silently choosing an interpretation.
 
