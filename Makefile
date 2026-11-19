@@ -10,8 +10,8 @@ INCLUDES := -Isrc/shell
 
 all: case01
 
-case01: src/game/main.c src/shell/shell.c src/shell/shell.h
-	$(CC) $(CFLAGS) $(INCLUDES) $(NCURSES_CFLAGS) -o $@ src/game/main.c src/shell/shell.c $(NCURSES_LIBS)
+case01: src/game/main.c src/game/game.c src/game/game.h src/shell/shell.c src/shell/shell.h
+	$(CC) $(CFLAGS) $(INCLUDES) $(NCURSES_CFLAGS) -o $@ src/game/main.c src/game/game.c src/shell/shell.c $(NCURSES_LIBS)
 
 clean:
 	rm -f case01
