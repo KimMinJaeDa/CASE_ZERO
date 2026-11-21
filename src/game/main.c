@@ -7,7 +7,20 @@
 #include <wchar.h>
 #include "game.h"
 
-enum Screen { SCREEN_HOUSE, SCREEN_TERMINAL };
+/*
+ * A-09: game states (docs/development.md 4.4). Only HOME and SHELL have a
+ * screen and input today. The others are reserved for A-13 to A-16, and no
+ * transition reaches them yet.
+ */
+enum GameState {
+    STATE_HOME,               /* house exploration, investigation messages */
+    STATE_INVESTIGATION,      /* investigation notebook (A-13), not implemented */
+    STATE_SHELL,              /* shell_run() is running */
+    STATE_ACCUSATION,         /* suspect selection (A-14), not implemented */
+    STATE_ENDING_CLOSED,      /* CASE CLOSED (A-16), not implemented */
+    STATE_ENDING_UNRESOLVED,  /* CASE UNRESOLVED (A-16), not implemented */
+    STATE_COUNT
+};
 enum Object {
     /* 현관 */
     OBJ_DOORLOCK, OBJ_SHOE_CABINET, OBJ_UMBRELLA_STAND, OBJ_DOORMAT,
@@ -210,6 +223,16 @@ static bool required_investigation_done(void)
     return true;
 }
 
+/*
+ * A-11: investigation-complete story event. It fires once per game session,
+ * on the first investigation that completes required_objects[], and stays
+ * pending until the current investigation message is closed.
+ * [Not connected] With A-20, pending HOME messages show in this order:
+ * Guardian ERROR, then this event, then FILE_CHANGED.
+ */
+static bool investigation_event_fired = false;
+static bool investigation_event_pending = false;
+
 static bool is_close_key(int key)
 {
     return key == ' ' || key == '\n' || key == '\r' || key == KEY_ENTER;
@@ -359,91 +382,200 @@ static int find_interaction(void)
     return -1;
 }
 
+/* Bottom status line in HOME; investigation messages use inspect instead. */
+static const wchar_t *status_message = L"집 안을 둘러보세요.";
+
+/* States whose screen and input exist. */
+static bool state_implemented(enum GameState state)
+{
+    return state == STATE_HOME || state == STATE_SHELL;
+}
+
+/* Result of checking a state value before the main loop handles it. */
+enum StateCheck {
+    STATE_CHECK_OK,             /* implemented state */
+    STATE_CHECK_UNIMPLEMENTED,  /* valid GameState, no screen yet (A-13 to A-16) */
+    STATE_CHECK_INVALID         /* not a GameState value */
+};
+
+static enum StateCheck check_state(enum GameState state)
+{
+    if ((unsigned)state >= STATE_COUNT) return STATE_CHECK_INVALID;
+    return state_implemented(state) ? STATE_CHECK_OK : STATE_CHECK_UNIMPLEMENTED;
+}
+
+static const char *state_name(enum GameState state)
+{
+    static const char *const names[STATE_COUNT] = {
+        [STATE_HOME] = "HOME", [STATE_INVESTIGATION] = "INVESTIGATION",
+        [STATE_SHELL] = "SHELL", [STATE_ACCUSATION] = "ACCUSATION",
+        [STATE_ENDING_CLOSED] = "ENDING_CLOSED", [STATE_ENDING_UNRESOLVED] = "ENDING_UNRESOLVED",
+    };
+    return (unsigned)state < STATE_COUNT ? names[state] : "?";
+}
+
+/*
+ * Development diagnostics for state errors. No transition produces them in
+ * normal play. The first error is kept and all are counted; the report goes
+ * to stderr after ncurses has shut down (report_state_errors()).
+ */
+static struct {
+    int unimplemented_count;
+    int invalid_count;
+    int first_value;
+    enum StateCheck first_kind;
+} state_errors;
+
+/*
+ * A state that is not implemented, or not a state at all, is recorded as an
+ * error and replaced by HOME, so no wrong screen is drawn.
+ */
+static enum GameState resolve_state(enum GameState state)
+{
+    enum StateCheck check = check_state(state);
+    if (check == STATE_CHECK_OK) return state;
+
+    if (state_errors.unimplemented_count + state_errors.invalid_count == 0) {
+        state_errors.first_kind = check;
+        state_errors.first_value = (int)state;
+    }
+    if (check == STATE_CHECK_UNIMPLEMENTED) ++state_errors.unimplemented_count;
+    else ++state_errors.invalid_count;
+    return STATE_HOME;
+}
+
+/* Print recorded state errors. Call only after game_shutdown() (curses is off). */
+static void report_state_errors(void)
+{
+    if (state_errors.unimplemented_count + state_errors.invalid_count == 0) return;
+    fprintf(stderr, "case01: internal state error: %d unimplemented, %d invalid; replaced by HOME.\n",
+            state_errors.unimplemented_count, state_errors.invalid_count);
+    if (state_errors.first_kind == STATE_CHECK_UNIMPLEMENTED)
+        fprintf(stderr, "case01: first: unimplemented state %s (%d)\n",
+                state_name((enum GameState)state_errors.first_value), state_errors.first_value);
+    else
+        fprintf(stderr, "case01: first: invalid state value %d\n", state_errors.first_value);
+}
+
+/*
+ * State after shell_run() returns. The current Shell API returns 0 (exit)
+ * or -1 (case root unusable), and both go back to HOME.
+ * [Not connected] With the v3.0 Shell API (interfaces.md 6.1, development.md 4.4):
+ * SHELL_EXIT_NORMAL and SHELL_EXIT_ERROR -> HOME,
+ * SHELL_EXIT_NOTE_CLOSED -> ACCUSATION, SHELL_EXIT_QUIT -> quit.
+ */
+static enum GameState state_after_shell(int shell_result)
+{
+    (void)shell_result;
+    return STATE_HOME;
+}
+
+/* SHELL: run the Shell with blocking input, then leave the state. */
+static enum GameState run_shell_state(void)
+{
+    int shell_result = game_run_shell("data/case01");
+    status_message = shell_result == 0 ? L"컴퓨터에서 돌아왔습니다." : L"게임 데이터 폴더를 열지 못했습니다.";
+    draw_house(status_message);
+    return state_after_shell(shell_result);
+}
+
+/*
+ * HOME: handle one key (A-02 to A-06, A-10, story.md 9.8). Return the next
+ * state. *quit is set by Q, which also works while a message is open.
+ */
+static enum GameState home_handle_key(int key, bool *quit)
+{
+    if (key == 'q' || key == 'Q') {
+        *quit = true;
+        return STATE_HOME;
+    }
+    if (key == KEY_RESIZE || LINES < SCREEN_MIN_ROWS || COLS < SCREEN_MIN_COLS) {
+        draw_house(status_message);
+        return STATE_HOME;
+    }
+    if (inspect.open) {
+        /* Movement and interaction stay blocked until SPACE or ENTER (story.md 9.2). */
+        if (is_close_key(key)) {
+            if (investigation_event_pending) {
+                investigation_event_pending = false;
+                open_inspect_message(L"현장에 남겨진 주요 흔적을 확인했다. 이제 작업실의 컴퓨터를 조사해야겠다.", L"");
+            } else {
+                inspect.open = false;
+            }
+            status_message = L"";
+            draw_house(status_message);
+        }
+        return STATE_HOME;
+    }
+
+    int dx = 0, dy = 0;
+    switch (key) {
+    case 'w': case 'W': case KEY_UP: dy = -1; break;
+    case 's': case 'S': case KEY_DOWN: dy = 1; break;
+    case 'a': case 'A': case KEY_LEFT: dx = -1; break;
+    case 'd': case 'D': case KEY_RIGHT: dx = 1; break;
+    case 'e': case 'E': {
+        int object = find_interaction();
+        bool first_investigation = object >= 0 && record_investigation(object) == 1;
+        if (first_investigation && !investigation_event_fired && required_investigation_done()) {
+            investigation_event_fired = true;
+            investigation_event_pending = true;
+        }
+        if (object < 0) {
+            open_inspect_message(L"조사할 수 있는 물건이 없습니다.", L"");
+        } else if (object == OBJ_COMPUTER) {
+            if (required_investigation_done()) return STATE_SHELL;
+            /* Never name the missing objects (story.md 9.8). */
+            open_inspect_message(L"다른 곳을 좀 더 둘러보는 게 좋을 것 같다.", L"");
+        } else {
+            open_inspect_message(objects[object].message_line1, objects[object].message_line2);
+        }
+        break;
+    }
+    default: break;
+    }
+
+    if (dx || dy) {
+        facing_x = dx;
+        facing_y = dy;
+        if (!is_blocked(player_x + dx, player_y + dy)) {
+            player_x += dx;
+            player_y += dy;
+            status_message = L"";
+        } else {
+            status_message = L"그쪽으로는 갈 수 없습니다.";
+        }
+    }
+    draw_house(status_message);
+    return STATE_HOME;
+}
+
 int main(void)
 {
     GameContext ctx = {0};
     if (game_init(&ctx) < 0) return EXIT_FAILURE;
 
-    enum Screen screen = SCREEN_HOUSE;
-    const wchar_t *message = L"집 안을 둘러보세요.";
-    int key;
-    draw_house(message);
+    enum GameState state = STATE_HOME;
+    bool quit = false;
+    draw_house(status_message);
 
-    for (;;) {
-        if (game_quit_requested()) break;
-        key = getch();
+    while (!quit && !game_quit_requested()) {
+        enum GameState resolved = resolve_state(state);
+        if (resolved != state) draw_house(status_message);
+        state = resolved;
+
+        if (state == STATE_SHELL) {
+            state = run_shell_state();
+            continue;
+        }
+        /* STATE_HOME */
+        int key = getch();
         if (key == ERR) continue;
-        if (key == 'q' || key == 'Q') break;
-        if (key == KEY_RESIZE) {
-            draw_house(message);
-            continue;
-        }
-        if (LINES < SCREEN_MIN_ROWS || COLS < SCREEN_MIN_COLS) {
-            draw_house(message);
-            continue;
-        }
-        if (inspect.open) {
-            /* Movement and interaction stay blocked until SPACE or ENTER (story.md 9.2). */
-            if (is_close_key(key)) {
-                inspect.open = false;
-                message = L"";
-                draw_house(message);
-            }
-            continue;
-        }
-        int dx = 0, dy = 0;
-        switch (key) {
-        case 'w': case 'W': case KEY_UP: dy = -1; break;
-        case 's': case 'S': case KEY_DOWN: dy = 1; break;
-        case 'a': case 'A': case KEY_LEFT: dx = -1; break;
-        case 'd': case 'D': case KEY_RIGHT: dx = 1; break;
-        case 'e': case 'E': {
-            int object = find_interaction();
-            if (object >= 0) (void)record_investigation(object);
-            if (object < 0) {
-                open_inspect_message(L"조사할 수 있는 물건이 없습니다.", L"");
-            } else if (object == OBJ_COMPUTER) {
-                if (required_investigation_done()) {
-                    screen = SCREEN_TERMINAL;
-                } else {
-                    /* Never name the missing objects (story.md 9.8). */
-                    open_inspect_message(L"다른 곳을 좀 더 둘러보는 게 좋을 것 같다.", L"");
-                }
-            } else {
-                open_inspect_message(objects[object].message_line1, objects[object].message_line2);
-            }
-            break;
-        }
-        default: break;
-        }
-
-        if (screen == SCREEN_TERMINAL) {
-            int shell_result = game_run_shell("data/case01");
-            screen = SCREEN_HOUSE;
-            if (shell_result == 0) {
-                message = L"컴퓨터에서 돌아왔습니다.";
-            } else {
-                message = L"게임 데이터 폴더를 열지 못했습니다.";
-            }
-            draw_house(message);
-            continue;
-        }
-
-        if (dx || dy) {
-            facing_x = dx;
-            facing_y = dy;
-            if (!is_blocked(player_x + dx, player_y + dy)) {
-                player_x += dx;
-                player_y += dy;
-                message = L"";
-            } else {
-                message = L"그쪽으로는 갈 수 없습니다.";
-            }
-        }
-        draw_house(message);
+        state = home_handle_key(key, &quit);
     }
 
     game_shutdown(&ctx);
+    report_state_errors();
     int signo = game_quit_requested();
     return signo ? 128 + signo : EXIT_SUCCESS;
 }
