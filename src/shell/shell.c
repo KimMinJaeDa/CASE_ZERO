@@ -761,8 +761,9 @@ static bool execute_command(int root_fd, char *cwd, const char *input, History *
     return true;
 }
 
-int shell_run(const char *case_directory)
+int shell_run(const char *case_directory, const ShellHooks *hooks)
 {
+    (void)hooks; /* Phase 1: hooks are wired in Phase 2 */
     int root_fd = open_case_root(case_directory);
     if (root_fd < 0) return -1;
     int shell_root = dup(root_fd);
@@ -797,5 +798,15 @@ int shell_run(const char *case_directory)
         running = execute_command(shell_root, cwd, input, &history);
     }
     close(shell_root);
+    return 0;
+}
+
+/* Evidence access state (game-internal, never changes Linux permissions). */
+static int evidence_access_enabled;
+
+int shell_set_evidence_access(int enabled)
+{
+    if (enabled != 0 && enabled != 1) return -1;
+    evidence_access_enabled = enabled;
     return 0;
 }
