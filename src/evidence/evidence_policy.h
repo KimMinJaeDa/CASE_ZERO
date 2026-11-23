@@ -6,6 +6,9 @@
 
 #define EVIDENCE_REQUIRED_COUNT 3
 
+/* Submitted for a file that is not E-01..E-03 (9.2). Never stored. */
+#define EVIDENCE_ID_NONE "NONE"
+
 typedef struct {
     const char *id;     /* e.g. "E-01" */
     const char *title;  /* display title from story.md §6.2 */
