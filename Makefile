@@ -9,10 +9,10 @@ THREAD_FLAGS := -pthread
 
 SOURCES := src/game/main.c src/game/game.c src/shell/shell.c \
            src/evidence/evidence.c src/filesystem/filesystem.c \
-           src/guardian/guardian.c
+           src/guardian/guardian.c src/guardian/monitor.c
 HEADERS := src/game/game.h src/shell/shell.h src/evidence/evidence.h \
            src/evidence/evidence_policy.h src/filesystem/filesystem.h \
-           src/guardian/guardian.h
+           src/guardian/guardian.h src/guardian/monitor.h
 
 .PHONY: all clean
 
