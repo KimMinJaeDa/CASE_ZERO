@@ -903,10 +903,14 @@ static ShellAction view_final_note(int root_fd, char *cwd, History *history,
         int row = 4;
         char copy[sizeof(text)];
         memcpy(copy, text, used + 1);
-        char *save = NULL;
-        for (char *line = strtok_r(copy, "\n", &save); line && row < LINES - 3;
-             line = strtok_r(NULL, "\n", &save))
+        /* Split on '\n' by hand so blank lines in the note are kept (strtok_r drops them). */
+        char *line = copy;
+        while (line && *line != '\0' && row < LINES - 3) {
+            char *next = strchr(line, '\n');
+            if (next) *next++ = '\0';
             mvaddstr(row++, 6, line);
+            line = next;
+        }
         mvhline(LINES - 3, 4, '-', COLS - 8);
         mvaddstr(LINES - 2, 4, "q: 닫기");
         refresh();
