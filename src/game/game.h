@@ -12,6 +12,8 @@
 
 /* Case data root passed to filesystem_prepare_case() and shell_run() (interfaces.md 5.1, 6.1). */
 #define GAME_CASE_DIRECTORY "data/case01"
+/* Directory Guardian watches, passed to guardian_start() (interfaces.md 3.1, 12.1 step 3). */
+#define GAME_EVIDENCE_DIRECTORY GAME_CASE_DIRECTORY "/Evidence"
 
 /*
  * Process-level resources owned by the Game module.
@@ -23,8 +25,10 @@
  *
  * evidence_ready: evidence_init() succeeded; game_shutdown() calls
  *                 evidence_cleanup() once (docs/interfaces.md 12.1, 12.2).
- * guardian_started: reserved for the Guardian integration. It stays false
- *                   until guardian_start() is connected.
+ * guardian_started: guardian_start() succeeded; game_shutdown() calls
+ *                   guardian_stop() once, after the monitor thread is joined.
+ * monitor_started: game_monitor_start() succeeded; game_shutdown() stops and
+ *                  joins the thread before guardian_stop() (12.2 steps 2-3).
  */
 typedef struct {
     SCREEN *screen;
@@ -32,6 +36,7 @@ typedef struct {
     bool signals_ready;
     bool guardian_started;
     bool evidence_ready;
+    bool monitor_started;
 } GameContext;
 
 /* Initialize the game process; return 0 on success, -1 after releasing partial resources. */
@@ -58,7 +63,8 @@ enum ShellExit game_run_shell(const char *case_directory);
  * shared state: the request slot, the reply slot, the event queue, the dropped
  * counter, the availability state, the log buffer, and the stop flag.
  *
- * Not yet connected to game_init()/game_shutdown() (guide.md A4; A5 connects it).
+ * game_init() starts it after guardian_start() (12.1 step 7), and
+ * game_shutdown() joins it before guardian_stop() (12.2 steps 2-3).
  */
 
 /* Reply wait limit for one request (10.3, decided). */

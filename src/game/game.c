@@ -87,11 +87,17 @@ int game_init(GameContext *ctx)
     }
 
     /*
-     * 3. [Not connected] guardian_start("data/case01/Evidence") — interfaces.md 3.1.
-     *    This is the fork(); no thread exists yet, and the UI is not created.
-     *    On failure print the error and exit before the UI (11.2); guardian_stop() is not called.
-     *    On success set ctx->guardian_started = true.
+     * 3. Guardian Process (interfaces.md 3.1). This is the fork(): no thread
+     *    exists yet, and the UI is not created. On failure exit before the UI
+     *    (11.2); guardian_start() has already cleaned up, so guardian_stop()
+     *    is not called.
      */
+    if (guardian_start(GAME_EVIDENCE_DIRECTORY) < 0) {
+        perror("guardian_start");
+        fprintf(stderr, "Guardian을 시작할 수 없습니다: %s\n", GAME_EVIDENCE_DIRECTORY);
+        return -1;
+    }
+    ctx->guardian_started = true;
 
     /* 4. Signal handlers: after fork (child keeps defaults), before newterm (ncurses keeps ours). */
     if (signals_install() < 0) {
@@ -108,12 +114,18 @@ int game_init(GameContext *ctx)
     }
     ctx->evidence_ready = true;
 
+    /* 6. Evidence access stays disabled by default; no call is needed (interfaces.md 6.2 rule 1). */
+
     /*
-     * 6. Evidence access stays disabled by default; no call is needed (interfaces.md 6.2 rule 1).
-     *
-     * 7. [Not connected] Create the Game Monitor Thread (A-22) with all signals
-     *    blocked (interfaces.md 10.7). On failure call game_shutdown(ctx) and return -1.
+     * 7. Game Monitor Thread (A-22), after the fork and with all signals
+     *    blocked in it, so SIGINT/SIGTERM/SIGHUP reach the main thread (10.7).
      */
+    if (game_monitor_start() < 0) {
+        fprintf(stderr, "Guardian 감시 스레드를 시작할 수 없습니다.\n");
+        game_shutdown(ctx);
+        return -1;
+    }
+    ctx->monitor_started = true;
 
     /* 8. Terminal UI (ncurses). */
     if (ui_init(ctx) < 0) {
@@ -133,11 +145,21 @@ void game_shutdown(GameContext *ctx)
     (void)shell_set_evidence_access(0);
 
     /*
-     * 2. [Not connected] If the Game Monitor Thread was created: stop request (A-25),
-     *    then pthread_join() (A-26), before guardian_stop().
-     * 3. [Not connected] if (ctx->guardian_started) { guardian_stop(); ctx->guardian_started = false; }
-     *    (also when Guardian is UNAVAILABLE)
+     * 2. Game Monitor Thread: stop request (A-25), then pthread_join() (A-26).
+     *    It must be gone before guardian_stop() closes the socket it polls.
      */
+    if (ctx->monitor_started) {
+        if (game_monitor_stop() < 0) {
+            fprintf(stderr, "Guardian 감시 스레드를 종료할 수 없습니다.\n");
+        }
+        ctx->monitor_started = false;
+    }
+
+    /* 3. Guardian Process: SHUTDOWN, reap, SIGKILL after the timeout (C). Also when UNAVAILABLE. */
+    if (ctx->guardian_started) {
+        guardian_stop();
+        ctx->guardian_started = false;
+    }
 
     /* 4. Local evidence registry. */
     if (ctx->evidence_ready) {
