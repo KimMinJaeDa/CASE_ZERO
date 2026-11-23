@@ -5,16 +5,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <wchar.h>
+#include "evidence.h"
 #include "game.h"
 
 /*
- * A-09: game states (docs/development.md 4.4). Only HOME and SHELL have a
- * screen and input today. The others are reserved for A-13 to A-16, and no
- * transition reaches them yet.
+ * A-09: game states (docs/development.md 4.4). HOME, INVESTIGATION and SHELL
+ * have a screen and input today. The others are reserved for A-14 to A-16.
  */
 enum GameState {
     STATE_HOME,               /* house exploration, investigation messages */
-    STATE_INVESTIGATION,      /* investigation notebook (A-13), not implemented */
+    STATE_INVESTIGATION,      /* investigation notebook (A-13) */
     STATE_SHELL,              /* shell_run() is running */
     STATE_ACCUSATION,         /* suspect selection (A-14), not implemented */
     STATE_ENDING_CLOSED,      /* CASE CLOSED (A-16), not implemented */
@@ -335,7 +335,7 @@ static void draw_house(const wchar_t *message)
 
     mvaddwstr(player_y, player_x, L"@");
 
-    mvaddwstr(ROW_CONTROLS, 4, L"WASD / 방향키 이동     E 조사     Q 종료");
+    mvaddwstr(ROW_CONTROLS, 4, L"WASD / 방향키 이동     E 조사     Tab 수사 노트     Q 종료");
     if (inspect.open) {
         mvaddwstr(ROW_MESSAGE_1, 4, inspect.line1);
         if (inspect.line2[0] != L'\0') mvaddwstr(ROW_MESSAGE_2, 4, inspect.line2);
@@ -388,7 +388,75 @@ static const wchar_t *status_message = L"집 안을 둘러보세요.";
 /* States whose screen and input exist. */
 static bool state_implemented(enum GameState state)
 {
-    return state == STATE_HOME || state == STATE_SHELL;
+    return state == STATE_HOME || state == STATE_INVESTIGATION || state == STATE_SHELL;
+}
+
+/*
+ * A-10: game flags, kept for the whole session (interfaces.md 11.1 rule 4).
+ * authorized: Guardian approved Evidence access. [Not connected] Set by A-19
+ *             (guide.md A7) when request_unlock receives UNLOCK_RESULT(1).
+ * note_closed: the Shell returned SHELL_EXIT_NOTE_CLOSED (interfaces.md 6.5).
+ */
+static struct {
+    bool authorized;
+    bool note_closed;
+} game_flags;
+
+static bool is_notebook_key(int key)
+{
+    return key == '\t';
+}
+
+/*
+ * A-13: investigation notebook (INVESTIGATION state). It lists only the
+ * evidence the local registry holds (evidence_is_registered() == 1), in
+ * EVIDENCE_REQUIRED order, with the ID and title from evidence_policy.h.
+ */
+static void draw_notebook(void)
+{
+    erase();
+    if (LINES < SCREEN_MIN_ROWS || COLS < SCREEN_MIN_COLS) {
+        mvaddwstr(0, 0, L"터미널 창을 최소 100x30 크기로 키워 주세요.");
+        refresh();
+        return;
+    }
+    mvaddwstr(0, 3, L"CASE 01");
+    mvaddwstr(0, 13, L"수사 노트");
+
+    int registered = 0;
+    bool lookup_failed = false;
+    int row = 4;
+    for (int i = 0; i < EVIDENCE_REQUIRED_COUNT; ++i) {
+        int result = evidence_is_registered(EVIDENCE_REQUIRED[i].id);
+        if (result < 0) {
+            /* Only a bad argument returns -1; the IDs come from the policy table. */
+            lookup_failed = true;
+            continue;
+        }
+        if (result == 0) continue;
+        ++registered;
+        mvprintw(row++, 4, "%-6s%s", EVIDENCE_REQUIRED[i].id, EVIDENCE_REQUIRED[i].title);
+    }
+    mvprintw(2, 4, "등록한 증거 (%d / %d)", registered, EVIDENCE_REQUIRED_COUNT);
+    if (registered == 0) mvaddwstr(row++, 4, L"아직 등록한 증거가 없습니다.");
+    if (lookup_failed) mvaddwstr(row + 1, 4, L"일부 증거의 등록 상태를 확인할 수 없습니다.");
+
+    mvaddwstr(ROW_CONTROLS, 4, L"Tab 닫기");
+    refresh();
+}
+
+/* INVESTIGATION: only Tab closes the notebook (development.md 4.4); Q is ignored here. */
+static enum GameState notebook_handle_key(int key)
+{
+    if (key == KEY_RESIZE || LINES < SCREEN_MIN_ROWS || COLS < SCREEN_MIN_COLS) {
+        draw_notebook();
+        return STATE_INVESTIGATION;
+    }
+    if (is_notebook_key(key)) {
+        draw_house(status_message);
+        return STATE_HOME;
+    }
+    return STATE_INVESTIGATION;
 }
 
 /* Result of checking a state value before the main loop handles it. */
@@ -468,7 +536,9 @@ static void report_state_errors(void)
 static enum GameState state_after_shell(enum ShellExit shell_result, bool *quit)
 {
     switch (shell_result) {
-    case SHELL_EXIT_NOTE_CLOSED: return STATE_ACCUSATION;
+    case SHELL_EXIT_NOTE_CLOSED:
+        game_flags.note_closed = true;
+        return STATE_ACCUSATION;
     case SHELL_EXIT_QUIT:
         *quit = true;
         return STATE_HOME;
@@ -529,6 +599,11 @@ static enum GameState home_handle_key(int key, bool *quit)
             draw_house(status_message);
         }
         return STATE_HOME;
+    }
+    /* A-13: Tab opens the notebook, but not while a message is open (story.md 9.2). */
+    if (is_notebook_key(key)) {
+        draw_notebook();
+        return STATE_INVESTIGATION;
     }
 
     int dx = 0, dy = 0;
@@ -591,10 +666,10 @@ int main(void)
             state = run_shell_state(&quit);
             continue;
         }
-        /* STATE_HOME */
         int key = getch();
         if (key == ERR) continue;
-        state = home_handle_key(key, &quit);
+        if (state == STATE_INVESTIGATION) state = notebook_handle_key(key);
+        else state = home_handle_key(key, &quit);  /* STATE_HOME */
     }
 
     game_shutdown(&ctx);
