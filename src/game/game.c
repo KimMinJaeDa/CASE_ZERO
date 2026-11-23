@@ -375,7 +375,10 @@ static void handle_reply(const GuardianEvent *event)
             memcpy(monitor.log_lines[monitor.log_count++], event->message, GUARDIAN_MESSAGE_MAX);
             return; /* collect until LOG_END */
         }
-        if (event->type != GUARDIAN_EVENT_LOG_END) {
+        /* 3.6, 7.4: LOG_END(n) carries the number of entries actually sent. */
+        if (event->type != GUARDIAN_EVENT_LOG_END ||
+            event->value < 0 || event->value > GUARDIAN_LOG_QUERY_MAX ||
+            (size_t)event->value != monitor.log_count) {
             monitor_set_unavailable();
             return;
         }
@@ -452,6 +455,13 @@ static void *game_monitor_main(void *argument)
                 monitor_set_unavailable(); /* 10.6: a send failure is fatal */
                 continue;
             }
+            /*
+             * 10.4: main may have timed out (UNAVAILABLE) or asked to stop while
+             * the send ran. Check again before starting a new poll.
+             */
+            monitor_lock();
+            if (monitor.stop || monitor.unavailable) continue;
+            monitor_unlock();
         }
 
         GuardianEvent event;

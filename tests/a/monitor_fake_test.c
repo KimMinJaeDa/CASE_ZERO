@@ -13,11 +13,18 @@ static int reply_value = 1;
 static const char *reply_id_override = NULL;
 static int reply_type_override = 0;
 static int log_entries = 0;
+static int log_end_override = 0;      /* nonzero: send log_end_value instead of the real count */
+static int log_end_value = 0;
+static int send_delay_ms = 0;         /* nonzero: stall inside the send and answer nothing */
 static int base_threads;
 
 /* Answers each send like Guardian would (7.3, 7.4), with the overrides above. */
 static void answer(int message_type, const char *evidence_id)
 {
+    if (send_delay_ms > 0) {
+        test_sleep_ms(send_delay_ms);
+        return;
+    }
     switch (message_type) {
     case MSG_REGISTER_EVIDENCE:
         fake_push_event(reply_type_override ? reply_type_override : GUARDIAN_EVENT_REGISTER_RESULT,
@@ -33,7 +40,7 @@ static void answer(int message_type, const char *evidence_id)
             snprintf(line, sizeof line, "[2026-11-24 10:00:%02d] 시작 %d", i % 60, i);
             fake_push_event(GUARDIAN_EVENT_LOG_ENTRY, 0, "", line);
         }
-        fake_push_event(GUARDIAN_EVENT_LOG_END, log_entries, "", "");
+        fake_push_event(GUARDIAN_EVENT_LOG_END, log_end_override ? log_end_value : log_entries, "", "");
         break;
     }
 }
@@ -46,6 +53,9 @@ static void fresh(void)
     reply_id_override = NULL;
     reply_type_override = 0;
     log_entries = 0;
+    log_end_override = 0;
+    log_end_value = 0;
+    send_delay_ms = 0;
     CHECK(game_monitor_start() == 0);
 }
 
@@ -174,6 +184,45 @@ int main(void)
     fresh();
     log_entries = GUARDIAN_LOG_QUERY_MAX + 1;
     expect_unavailable_after("more than 64 LOG_ENTRY", game_guardian_log(lines, &count, &reply) == -1);
+
+    fresh();
+    log_entries = 2;
+    log_end_override = 1;
+    log_end_value = 3;
+    expect_unavailable_after("2 LOG_ENTRY then LOG_END(3)", game_guardian_log(lines, &count, &reply) == -1);
+
+    fresh();
+    log_entries = 0;
+    log_end_override = 1;
+    log_end_value = -1;
+    expect_unavailable_after("LOG_END(-1)", game_guardian_log(lines, &count, &reply) == -1);
+
+    fresh();
+    log_entries = 0;
+    log_end_override = 1;
+    log_end_value = GUARDIAN_LOG_QUERY_MAX + 1;
+    expect_unavailable_after("LOG_END(65) with 0 entries", game_guardian_log(lines, &count, &reply) == -1);
+
+    fresh();
+    fake_push_event(GUARDIAN_EVENT_ERROR, 99, "", "unknown");
+    settle();
+    expect_unavailable_after("ERROR(99) unknown code treated as fatal",
+                             game_guardian_pop_event(&event) == 1 && event.value == 99);
+
+    /*
+     * 10.4 race: the send stalls past the reply timeout, so main sets UNAVAILABLE
+     * while the monitor thread is still inside the send. When the send returns 0
+     * the thread must not start another poll.
+     */
+    fresh();
+    send_delay_ms = GAME_GUARDIAN_REPLY_TIMEOUT_MS + 300;
+    CHECK(game_guardian_unlock(&reply) == -1 && game_guardian_unavailable());
+    int polls_at_timeout = fake_poll_count();
+    test_sleep_ms(300 + 2 * GAME_MONITOR_POLL_SLICE_MS);  /* the send has returned by now */
+    CHECK(fake_poll_count() == polls_at_timeout);
+    CHECK(fake_send_count() == 1);
+    finish();
+    printf("PASS: send outlasting the reply timeout -> no poll after the send returns\n");
 
     fresh();
     fake_set_send_result(-1);
