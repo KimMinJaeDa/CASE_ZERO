@@ -1,0 +1,6 @@
+[guardian] 2026-11-12 23:30:00  Guardian 시작 (보호 대상: Evidence/)
+[guardian] 2026-11-13 21:48:02  접근 요청  user=minho  결과=거부
+[guardian] 2026-11-13 21:48:20  접근 요청  user=minho  결과=거부
+[guardian] 2026-11-13 21:48:41  접근 요청  user=minho  결과=거부
+[guardian] 2026-11-13 21:48:41  경고: 연속 3회 실패. 접근 잠금 유지
+[guardian] 2026-11-13 21:52:40  감지: Documents/audit_draft.txt 수정됨

@@ -1,0 +1,6 @@
+# Guardian 설정 파일
+# 작성자: jaeyoon
+
+protected = Evidence/
+mode      = lock
+log       = Logs/.guardian.log
