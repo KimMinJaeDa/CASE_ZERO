@@ -549,11 +549,9 @@ static void stat_file(int root_fd, const char *cwd, const char *requested, Histo
         print_error(history, "stat", requested);
         return;
     }
-    char permissions[11], accessed[40], modified[40], changed[40];
+    char permissions[11], modified[40];
     permission_string(st.st_mode, permissions);
-    format_time_value(st.st_atime, accessed);
     format_time_value(st.st_mtime, modified);
-    format_time_value(st.st_ctime, changed);
     history_printf(history, "File: %s", requested);
     history_printf(history, "Type: %s", file_kind(st.st_mode));
     history_printf(history, "Size: %lld bytes", (long long)st.st_size);
@@ -561,9 +559,7 @@ static void stat_file(int root_fd, const char *cwd, const char *requested, Histo
                    (unsigned int)(st.st_mode & 07777));
     history_printf(history, "Owner: UID %lu / GID %lu",
                    (unsigned long)st.st_uid, (unsigned long)st.st_gid);
-    history_printf(history, "Access time: %s", accessed);
     history_printf(history, "Modify time: %s", modified);
-    history_printf(history, "Change time: %s", changed);
 }
 
 static bool parse_arguments(const char *input, Arguments *args, const char **error)
