@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include "shell.h"
 #include "filesystem.h"
+#include "evidence.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -37,6 +38,42 @@ typedef struct {
     char values[ARG_COUNT][PATH_CAP];
     size_t count;
 } Arguments;
+
+/* Player command that registers a file as evidence (B decides the name). */
+#define REGISTER_COMMAND "register"
+#define EVIDENCE_DIR "Evidence"
+#define FINAL_NOTE_PATH "Evidence/account_handover_note.txt"
+#define WRONG_EVIDENCE_MESSAGE "다른 증거를 등록해 주세요."
+
+/* Which case file proves which required evidence ID (B internal, B-21). */
+typedef struct {
+    const char *path;  /* normalized path from the case root */
+    const char *id;
+} EvidenceFile;
+
+static const EvidenceFile EVIDENCE_FILES[] = {
+    { "Logs/.guardian.log",        "E-01" },
+    { "Documents/audit_draft.txt", "E-02" },
+    { "Logs/smart_doorlock.log",   "E-03" },
+};
+
+/* What the main loop should do after one command. */
+typedef enum {
+    ACTION_CONTINUE,
+    ACTION_EXIT,
+    ACTION_NOTE_CLOSED,
+    ACTION_QUIT
+} ShellAction;
+
+/* Evidence access state (game-internal, never changes Linux permissions). */
+static int evidence_access_enabled;
+
+static bool path_is_evidence(const char *normalized)
+{
+    size_t length = strlen(EVIDENCE_DIR);
+    return strncmp(normalized, EVIDENCE_DIR, length) == 0 &&
+           (normalized[length] == '\0' || normalized[length] == '/');
+}
 
 static void history_push(History *history, const char *text, size_t length)
 {
@@ -695,7 +732,167 @@ static bool require_count(const Arguments *args, size_t minimum, size_t maximum,
     return false;
 }
 
-static bool execute_command(int root_fd, char *cwd, const char *input, History *history)
+static int quit_now(const ShellHooks *hooks)
+{
+    return hooks && hooks->quit_requested && hooks->quit_requested(hooks->context);
+}
+
+static void add_hook_message(History *history, const char *message)
+{
+    char copy[SHELL_HOOK_MESSAGE_MAX];
+    snprintf(copy, sizeof(copy), "%s", message);
+    char *save = NULL;
+    for (char *line = strtok_r(copy, "\n", &save); line; line = strtok_r(NULL, "\n", &save))
+        history_add(history, line);
+}
+
+static const char *evidence_title(const char *id)
+{
+    for (int i = 0; i < EVIDENCE_REQUIRED_COUNT; ++i)
+        if (strcmp(EVIDENCE_REQUIRED[i].id, id) == 0) return EVIDENCE_REQUIRED[i].title;
+    return "";
+}
+
+static int registered_count(void)
+{
+    int count = 0;
+    for (int i = 0; i < EVIDENCE_REQUIRED_COUNT; ++i)
+        if (evidence_is_registered(EVIDENCE_REQUIRED[i].id) == 1) ++count;
+    return count;
+}
+
+/* Map a file to its evidence ID; NULL if it is not evidence or cannot be read. */
+static const char *resolve_evidence(int root_fd, const char *cwd, const char *requested)
+{
+    char normalized[PATH_CAP];
+    if (!normalize_path(cwd, requested, normalized, sizeof(normalized))) return NULL;
+    const char *id = NULL;
+    for (size_t i = 0; i < sizeof(EVIDENCE_FILES) / sizeof(EVIDENCE_FILES[0]); ++i)
+        if (strcmp(normalized, EVIDENCE_FILES[i].path) == 0) id = EVIDENCE_FILES[i].id;
+    if (!id) return NULL;
+
+    char parent[PATH_CAP];
+    const char *filename;
+    int parent_fd = open_parent_for_path(root_fd, cwd, requested, parent, &filename);
+    if (parent_fd < 0) return NULL;
+    struct stat st;
+    int result = fstatat(parent_fd, filename, &st, AT_SYMLINK_NOFOLLOW);
+    close(parent_fd);
+    if (result < 0 || !S_ISREG(st.st_mode)) return NULL;
+    return id;
+}
+
+static void show_status(const char *cwd, History *history, const char *text)
+{
+    history_add(history, text);
+    render_shell(cwd, history);
+}
+
+/* Registration flow, interfaces.md 9.2. Returns ACTION_QUIT if the game must quit. */
+static ShellAction register_evidence(int root_fd, const char *cwd, const char *requested,
+                                     const ShellHooks *hooks, History *history)
+{
+    const char *id = resolve_evidence(root_fd, cwd, requested);
+    if (!id) {
+        history_add(history, WRONG_EVIDENCE_MESSAGE);
+        return ACTION_CONTINUE;
+    }
+    if (evidence_is_registered(id) == 1) {
+        history_printf(history, "이미 등록된 증거입니다: %s %s", id, evidence_title(id));
+        return ACTION_CONTINUE;
+    }
+
+    int was_complete = evidence_is_complete();
+    int committed;
+    if (!hooks || !hooks->submit_evidence) {
+        committed = evidence_register(id);
+    } else {
+        char message[SHELL_HOOK_MESSAGE_MAX];
+        message[0] = '\0';
+        show_status(cwd, history, "Guardian 확인 중...");
+        int result = hooks->submit_evidence(hooks->context, id, message, sizeof(message));
+        add_hook_message(history, message);
+        if (quit_now(hooks)) return ACTION_QUIT;
+        if (result != SHELL_HOOK_ACCEPTED) return ACTION_CONTINUE;
+        committed = evidence_register(id);
+    }
+
+    if (committed < 0) {
+        history_add(history, "증거를 기록하지 못했습니다. 같은 명령을 다시 입력해 주세요.");
+        return ACTION_CONTINUE;
+    }
+    history_printf(history, "증거 등록: %s %s (%d/%d)", id, evidence_title(id),
+                   registered_count(), EVIDENCE_REQUIRED_COUNT);
+
+    /* Automatic unlock (interfaces.md 6.4): once, when this commit completes the set. */
+    if (committed == 1 && !was_complete && evidence_is_complete() &&
+        hooks && hooks->request_unlock) {
+        char message[SHELL_HOOK_MESSAGE_MAX];
+        message[0] = '\0';
+        show_status(cwd, history, "Guardian에 Evidence 해제를 요청하는 중...");
+        hooks->request_unlock(hooks->context, message, sizeof(message));
+        add_hook_message(history, message);
+        if (quit_now(hooks)) return ACTION_QUIT;
+    }
+    return ACTION_CONTINUE;
+}
+
+/* Full-screen viewer for the final note (interfaces.md 6.5). */
+static ShellAction view_final_note(int root_fd, char *cwd, History *history,
+                                   const ShellHooks *hooks)
+{
+    char parent[PATH_CAP];
+    const char *filename;
+    int parent_fd = open_parent_for_path(root_fd, "", FINAL_NOTE_PATH, parent, &filename);
+    int fd = parent_fd >= 0 ? openat(parent_fd, filename, O_RDONLY | O_NOFOLLOW | O_CLOEXEC) : -1;
+    if (parent_fd >= 0) close(parent_fd);
+    if (fd < 0) {
+        print_error(history, "cat", FINAL_NOTE_PATH);
+        return ACTION_CONTINUE;
+    }
+    char text[4096];
+    size_t used = 0;
+    for (;;) {
+        ssize_t amount = read(fd, text + used, sizeof(text) - 1 - used);
+        if (amount < 0 && errno == EINTR) continue;
+        if (amount <= 0) break;
+        used += (size_t)amount;
+        if (used == sizeof(text) - 1) break;
+    }
+    close(fd);
+    text[used] = '\0';
+
+    for (;;) {
+        erase();
+        mvaddstr(1, 4, "account_handover_note.txt");
+        mvhline(2, 4, '-', COLS - 8);
+        int row = 4;
+        char copy[sizeof(text)];
+        memcpy(copy, text, used + 1);
+        char *save = NULL;
+        for (char *line = strtok_r(copy, "\n", &save); line && row < LINES - 3;
+             line = strtok_r(NULL, "\n", &save))
+            mvaddstr(row++, 6, line);
+        mvhline(LINES - 3, 4, '-', COLS - 8);
+        mvaddstr(LINES - 2, 4, "[q] 메모 닫기");
+        refresh();
+        int key = getch();
+        if (quit_now(hooks)) return ACTION_QUIT;
+        if (key == 'q' || key == 'Q') break;
+    }
+
+    /* Back to the Evidence screen, then hand over to the accusation step. */
+    snprintf(cwd, PATH_CAP, "%s", EVIDENCE_DIR);
+    history_add(history, "메모를 닫았습니다.");
+    history_add(history, "아무 키나 누르면 범인 지목으로 넘어갑니다.");
+    render_shell(cwd, history);
+    getch();
+    if (quit_now(hooks)) return ACTION_QUIT;
+    return ACTION_NOTE_CLOSED;
+}
+
+static ShellAction execute_command(int root_fd, char *cwd, const char *input, History *history,
+                                   const ShellHooks *hooks)
 {
     char prompt[INPUT_CAP + PATH_CAP + 8];
     if (cwd[0]) snprintf(prompt, sizeof(prompt), "~/%s$ %s", cwd, input);
@@ -706,20 +903,37 @@ static bool execute_command(int root_fd, char *cwd, const char *input, History *
     const char *parse_error;
     if (!parse_arguments(input, &args, &parse_error)) {
         history_printf(history, "parse: %s", parse_error);
-        return true;
+        return ACTION_CONTINUE;
     }
-    if (!args.count) return true;
+    if (!args.count) return ACTION_CONTINUE;
     const char *command = args.values[0];
 
+    /* Evidence access enforcement for every command that touches a path (6.2 rule 4). */
+    if (!evidence_access_enabled) {
+        for (size_t i = 1; i < args.count; ++i) {
+            if (args.values[i][0] == '-') continue;
+            char normalized[PATH_CAP];
+            if (normalize_path(cwd, args.values[i], normalized, sizeof(normalized)) &&
+                path_is_evidence(normalized)) {
+                if (strcmp(command, REGISTER_COMMAND) == 0)
+                    history_add(history, WRONG_EVIDENCE_MESSAGE);
+                else
+                    history_printf(history, "%s: %s: Guardian이 접근을 차단했습니다", command,
+                                   args.values[i]);
+                return ACTION_CONTINUE;
+            }
+        }
+    }
+
     if (strcmp(command, "help") == 0) {
-        if (!require_count(&args, 1, 1, "help", history)) return true;
-        history_add(history, "ls [-a] [DIR]  cd [DIR]  pwd  cat FILE  stat FILE");
+        if (!require_count(&args, 1, 1, "help", history)) return ACTION_CONTINUE;
+        history_add(history, "ls [-a] [DIR]  cd [DIR]  pwd  cat FILE  stat FILE  " REGISTER_COMMAND " FILE");
         history_add(history, "clear  help  exit  |  quote paths with 'single' or \"double\" quotes");
     } else if (strcmp(command, "pwd") == 0) {
-        if (!require_count(&args, 1, 1, "pwd", history)) return true;
+        if (!require_count(&args, 1, 1, "pwd", history)) return ACTION_CONTINUE;
         history_printf(history, "/%s", cwd);
     } else if (strcmp(command, "ls") == 0) {
-        if (!require_count(&args, 1, 3, "ls [-a] [DIR]", history)) return true;
+        if (!require_count(&args, 1, 3, "ls [-a] [DIR]", history)) return ACTION_CONTINUE;
         bool hidden = false;
         const char *path = "";
         if (args.count == 2) {
@@ -727,7 +941,7 @@ static bool execute_command(int root_fd, char *cwd, const char *input, History *
                 if (strcmp(args.values[1], "-a") && strcmp(args.values[1], "-la") &&
                     strcmp(args.values[1], "-al")) {
                     history_printf(history, "ls: unknown option: %s", args.values[1]);
-                    return true;
+                    return ACTION_CONTINUE;
                 }
                 hidden = true;
             } else path = args.values[1];
@@ -735,43 +949,49 @@ static bool execute_command(int root_fd, char *cwd, const char *input, History *
             if (strcmp(args.values[1], "-a") && strcmp(args.values[1], "-la") &&
                 strcmp(args.values[1], "-al")) {
                 history_printf(history, "ls: unknown option: %s", args.values[1]);
-                return true;
+                return ACTION_CONTINUE;
             }
             hidden = true;
             path = args.values[2];
         }
         list_directory(root_fd, cwd, path, hidden, history);
     } else if (strcmp(command, "cd") == 0) {
-        if (!require_count(&args, 1, 2, "cd [DIR]", history)) return true;
+        if (!require_count(&args, 1, 2, "cd [DIR]", history)) return ACTION_CONTINUE;
         change_directory(root_fd, cwd, args.count == 2 ? args.values[1] : "", history);
     } else if (strcmp(command, "cat") == 0) {
-        if (!require_count(&args, 2, 2, "cat FILE", history)) return true;
+        if (!require_count(&args, 2, 2, "cat FILE", history)) return ACTION_CONTINUE;
+        char normalized[PATH_CAP];
+        if (normalize_path(cwd, args.values[1], normalized, sizeof(normalized)) &&
+            strcmp(normalized, FINAL_NOTE_PATH) == 0)
+            return view_final_note(root_fd, cwd, history, hooks);
         cat_file(root_fd, cwd, args.values[1], history);
     } else if (strcmp(command, "stat") == 0) {
-        if (!require_count(&args, 2, 2, "stat FILE", history)) return true;
+        if (!require_count(&args, 2, 2, "stat FILE", history)) return ACTION_CONTINUE;
         stat_file(root_fd, cwd, args.values[1], history);
+    } else if (strcmp(command, REGISTER_COMMAND) == 0) {
+        if (!require_count(&args, 2, 2, REGISTER_COMMAND " FILE", history)) return ACTION_CONTINUE;
+        return register_evidence(root_fd, cwd, args.values[1], hooks, history);
     } else if (strcmp(command, "clear") == 0) {
-        if (!require_count(&args, 1, 1, "clear", history)) return true;
+        if (!require_count(&args, 1, 1, "clear", history)) return ACTION_CONTINUE;
         history->first = 0;
         history->count = 0;
         history->dropped_oldest = false;
     } else if (strcmp(command, "exit") == 0) {
-        if (!require_count(&args, 1, 1, "exit", history)) return true;
-        return false;
+        if (!require_count(&args, 1, 1, "exit", history)) return ACTION_CONTINUE;
+        return ACTION_EXIT;
     } else {
         history_printf(history, "%s: command not found (try help)", command);
     }
-    return true;
+    return ACTION_CONTINUE;
 }
 
 int shell_run(const char *case_directory, const ShellHooks *hooks)
 {
-    (void)hooks; /* Phase 1: hooks are wired in Phase 2 */
     int root_fd = open_case_root(case_directory);
-    if (root_fd < 0) return -1;
+    if (root_fd < 0) return SHELL_EXIT_ERROR;
     int shell_root = dup(root_fd);
     close(root_fd);
-    if (shell_root < 0) return -1;
+    if (shell_root < 0) return SHELL_EXIT_ERROR;
 
     History history = {0};
     char cwd[PATH_CAP] = "";
@@ -779,11 +999,20 @@ int shell_run(const char *case_directory, const ShellHooks *hooks)
     history_add(&history, "Try 'ls -a' to inspect hidden files.");
 
     char input[INPUT_CAP];
-    bool running = true;
-    while (running) {
+    int exit_code = SHELL_EXIT_NORMAL;
+    for (;;) {
+        /* Access was revoked while inside Evidence/: move to the case root (6.2 rule 5). */
+        if (!evidence_access_enabled && path_is_evidence(cwd)) {
+            cwd[0] = '\0';
+            history_add(&history, "Evidence 접근 권한이 없어 홈 폴더로 이동했습니다.");
+        }
         render_shell(cwd, &history);
         if (LINES < 20 || COLS < 80) {
             int key = getch();
+            if (quit_now(hooks)) {
+                exit_code = SHELL_EXIT_QUIT;
+                break;
+            }
             if (key == 27) break;
             continue;
         }
@@ -797,15 +1026,25 @@ int shell_run(const char *case_directory, const ShellHooks *hooks)
         int result = getnstr(input, (int)sizeof(input) - 1);
         noecho();
         curs_set(0);
+        if (quit_now(hooks)) {
+            exit_code = SHELL_EXIT_QUIT;
+            break;
+        }
         if (result == ERR) continue;
-        running = execute_command(shell_root, cwd, input, &history);
+        ShellAction action = execute_command(shell_root, cwd, input, &history, hooks);
+        if (action == ACTION_EXIT) break;
+        if (action == ACTION_NOTE_CLOSED) {
+            exit_code = SHELL_EXIT_NOTE_CLOSED;
+            break;
+        }
+        if (action == ACTION_QUIT) {
+            exit_code = SHELL_EXIT_QUIT;
+            break;
+        }
     }
     close(shell_root);
-    return 0;
+    return exit_code;
 }
-
-/* Evidence access state (game-internal, never changes Linux permissions). */
-static int evidence_access_enabled;
 
 int shell_set_evidence_access(int enabled)
 {
