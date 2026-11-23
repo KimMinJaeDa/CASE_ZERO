@@ -36,3 +36,23 @@ timeout 20s "$build_dir/test_monitor"
 단독 모듈 컴파일·테스트 완료. 기존 게임 make 빌드 통과.
 Guardian IPC 처리기와의 연결 및 MSG_FILE_CHANGED/MSG_ERROR 전달 테스트는 아직 수행하지 않았다.
 루트 Makefile은 변경하지 않았으므로 현재 게임 빌드에는 monitor.c가 포함되지 않는다.
+
+# C2 Guardian 프로세스 단독 테스트
+
+저장소 루트에서 빌드한다. 테스트는 프로세스 시그널, Linux /proc,
+서브리퍼를 사용하며 전용 임시 디렉터리에서 실행한다.
+
+```bash
+build_dir=$(mktemp -d)
+cc -std=c11 -Wall -Wextra -Wpedantic -Werror -O2 -DNDEBUG -pthread \
+   -Isrc/guardian -Isrc/evidence src/guardian/guardian.c \
+   src/guardian/monitor.c tests/guardian/test_lifecycle.c \
+   -Wl,--wrap=send -o "$build_dir/test_lifecycle"
+(cd "$build_dir" && timeout 15s ./test_lifecycle)
+```
+
+- 실제 Guardian과 C4 감시 모듈로 시작·종료 50회, FD·스레드·자식 회수를 검사한다.
+- 로그 초기화 실패, 없는 감시 경로, FD 부족을 검사한다.
+- 테스트 실행 파일에서만 START_RESULT를 바꿔 메시지 검증과 시작 제한 시간을 검사한다.
+- 부모 SIGKILL 후 EOF 종료, 자식 비정상 종료, 정지된 자식의 강제 회수를 검사한다.
+- 기존 test_stub은 C1 스텁을 검증한 드라이버다. C2 실행은 위 드라이버를 사용한다.
