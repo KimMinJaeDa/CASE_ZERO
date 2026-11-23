@@ -3,7 +3,7 @@
 **Project:** CASE ZERO
 **Course:** ELEC462 System Programming
 **Team:** 13
-**Version:** 3.0 r3 — official development baseline (adopted 2026-11-19, T1), with the T2 amendment (0.5)
+**Version:** 3.0 r4 — official development baseline (adopted 2026-11-19, T1), with the T2 amendment (0.5) and the A0 revision (2026-11-23)
 **Environment:** Ubuntu 24.04 / WSL2
 **Language:** C
 
@@ -12,7 +12,7 @@
 > - Story and gameplay rules come from `docs/story.md`. If this document contradicts story.md, this document is wrong and must be corrected.
 > - Work items, order, and test plans are in `docs/development.md`.
 > - **Section 2 is the only place where headers, structures, enums, and constants are defined.** Every later section describes behavior and refers back to section 2.
-> - Items listed in section 15 are not decided and need a decision before they are implemented.
+> - Items marked open in section 15 are not decided and need a decision before they are implemented.
 
 ---
 
@@ -27,6 +27,7 @@
 | 3.0 r3 (T1) | 2026-11-19 | Adopted by the user as the official development baseline for A, B, and C. No separate team approval step. |
 | 3.0 r3 (T2) | 2026-11-19 | Amendment: A keeps A-22–A-26 (game-side monitor thread). See 0.5. |
 | 3.0 r3 (final thread structure) | 2026-11-19 | User confirmed the two-thread structure (A Game Monitor Thread + C Guardian Monitor Thread) and A-23 = `guardian_poll_event()` loop. Added single-receiver rules (7.7), non-blocking game-side sends (7.5), condvar broadcast and request-slot states (10.7), and an overflow rule for non-fatal errors (10.5). No header, prototype, or IPC change. |
+| 3.0 r4 (A0) | 2026-11-23 | `docs/guide.md` §7 decisions: non-evidence files are submitted as `EVIDENCE_ID_NONE` and judged "증거로 인정되지 않음" by Guardian (2.1, 3.6, 6.3, 7.3, 9.2, 10.6, 11.2); `timeline` and `relate` commands (6.1); section 15 items 1–5 and 7 closed. One header line added (2.1); no prototype or IPC message change. |
 
 ### 0.1 Changes from v2.0 to v3.0
 
@@ -149,7 +150,7 @@ C ──▶ B   evidence_policy.h constants only (no function calls)
 
 **A — Game:**
 - House exploration, investigation messages, game state machine, suspect selection, endings, retry (story.md §8, §9).
-- The investigation-notebook screen (A-13), shown in the `INVESTIGATION` state. It is opened from `HOME` with a shortcut key (key undecided) and uses `evidence_is_registered()` and the `EVIDENCE_REQUIRED` titles. There is no Shell command for it.
+- The investigation-notebook screen (A-13), shown in the `INVESTIGATION` state. It is opened from `HOME` with the `Tab` key, closed with `Tab`, and uses `evidence_is_registered()` and the `EVIDENCE_REQUIRED` titles. There is no Shell command for it.
 - A development and demonstration path to the runtime Guardian log (`guardian_request_log()`, C-32). It is not a player-facing feature, and its access method is chosen at implementation.
 - The `ShellHooks` implementation.
 - Guardian lifecycle, events, and the event queue (section 10).
@@ -189,6 +190,9 @@ C ──▶ B   evidence_policy.h constants only (no function calls)
 #define EVIDENCE_ID_MAX 16
 
 #define EVIDENCE_REQUIRED_COUNT 3
+
+/* Submitted for a file that is not E-01..E-03 (9.2). Never stored. */
+#define EVIDENCE_ID_NONE "NONE"
 
 typedef struct {
     const char *id;     /* e.g. "E-01" */
@@ -444,7 +448,7 @@ Rules:
 | `type` | `value` | `evidence_id` | `message` |
 |---|---|---|---|
 | `GUARDIAN_EVENT_FILE_CHANGED` | `enum GuardianFileChange` | "" | Path relative to the watch path |
-| `GUARDIAN_EVENT_REGISTER_RESULT` | 1 accepted (new or already stored), 0 rejected | Submitted ID | Description |
+| `GUARDIAN_EVENT_REGISTER_RESULT` | 1 accepted (new or already stored), 0 rejected (any ID not in `EVIDENCE_REQUIRED`, including `EVIDENCE_ID_NONE`) | Submitted ID | Description. For `value = 0` exactly `증거로 인정되지 않음` (7.3) |
 | `GUARDIAN_EVENT_UNLOCK_RESULT` | 1 approved, 0 denied | "" | Description |
 | `GUARDIAN_EVENT_ERROR` | `enum GuardianErrorCode` | "" | Description |
 | `GUARDIAN_EVENT_LOG_ENTRY` | 0 | "" | One log line (7.6) |
@@ -454,7 +458,7 @@ Rules:
 
 1. Send `MSG_SHUTDOWN`. A failure here is ignored, because the child may already be dead.
 2. The child stops and joins the Guardian Monitor Thread, closes inotify, the pipe, the log, and its socket, then exits.
-3. The parent calls `waitpid()` for up to `GUARDIAN_STOP_TIMEOUT_MS` (C-internal, about 2000 ms). If the child is still alive, the parent sends `SIGKILL` and calls `waitpid()` again.
+3. The parent calls `waitpid()` for up to `GUARDIAN_STOP_TIMEOUT_MS` (C-internal, 2000 ms). If the child is still alive, the parent sends `SIGKILL` and calls `waitpid()` again.
 4. The parent closes its socket.
 
 The function is safe when Guardian was never started, failed, died, or was already stopped. Repeated calls do nothing.
@@ -513,7 +517,7 @@ Which case file corresponds to E-01, E-02, or E-03 is B's data and B's validatio
 |---|---|---|
 | Owner | B (B-36) | C (C-18, C-31) |
 | Content | Guardian access and deletion attempts recorded on 2026-11-13 (for example the 21:48 failures) | Events detected by the real Guardian Process while the game runs |
-| Location | A case file under `data/case01/` (B chooses the path) | Outside `data/case01/`. C chooses the path. The name must match `*.log` in `.gitignore`. |
+| Location | A case file under `data/case01/` (B chooses the path) | `logs/guardian.log`, relative to the game's working directory (outside `data/case01/`; ignored by `logs/` and `*.log` in `.gitignore`) |
 | Visible in the Shell | Yes | No |
 | Registrable | Yes, as E-01 | Never |
 | Player access | `cat` / `stat` | None. A's development and demonstration path only (`guardian_request_log()`) |
@@ -549,7 +553,7 @@ The runtime log is never written inside the watch path. Its entries never refere
 
 - `ctime` cannot be set from user space. It shows when `filesystem_prepare_case()` ran.
 - Reading a file can update its `atime` (`relatime`).
-- Whether the Shell's `stat` shows these fields is an open item (section 15).
+- The Shell's `stat` shows only `mtime` (section 15 item 4). `atime` and `ctime` are not shown.
 
 ---
 
@@ -577,8 +581,12 @@ Rules:
 2. The Shell needs blocking input. A sets `timeout(-1)` before the call and restores its own timeout after it.
 3. The Shell calls `quit_requested()` after every input attempt **and after every hook call returns**. Input interrupted by a signal returns `ERR`, which counts as an attempt. If `quit_requested()` returns nonzero, the Shell returns `SHELL_EXIT_QUIT` immediately, without waiting for more input.
 4. `shell_run()` never changes the Evidence access state.
-5. Player commands are `ls [-a]`, `cd`, `pwd`, `cat`, `stat`, `help`, `clear`, `exit`, and the registration command (6.3). There is no unlock command: unlock is automatic (6.4). `ps`, `kill`, and `accuse` do not exist.
+5. Player commands are `ls [-a]`, `cd`, `pwd`, `cat`, `stat`, `timeline`, `relate`, `help`, `clear`, `exit`, and the registration command `register` (6.3). There is no unlock command: unlock is automatic (6.4). `ps`, `kill`, and `accuse` do not exist.
 6. Before calling `submit_evidence` or `request_unlock`, the Shell should show a short status line (for example "Guardian 확인 중...") and `refresh()`, because the hook can block for up to A's reply timeout (10.3).
+7. `timeline` and `relate` take no arguments.
+   - `timeline` lists case files in time order, using only each file's `mtime`, shown in KST (5.3). A file is not listed if any component of its path begins with `.`, so files inside hidden directories are excluded too.
+   - `relate` shows the relations between registered evidence (IDs with `evidence_is_registered() == 1`). With fewer than two registered, it prints one notice line (wording is B's choice).
+   - Both follow the Evidence access rules of 6.2: while access is disabled they never list, read, or reveal anything under `Evidence/`. They use no hook and no other module's API (Timeline is B-internal, 1.2).
 
 ### 6.2 shell_set_evidence_access(enabled)
 
@@ -595,10 +603,10 @@ Rules:
 
 ### 6.3 Registration Command
 
-- Syntax: one file argument. The command name is chosen by B; `register FILE` is a placeholder.
+- Syntax: `register FILE` (one file argument).
 - Any file may be named (story.md §10.5).
 - Flow: see section 9.2.
-- The message for a non-evidence file is exactly `다른 증거를 등록해 주세요.` After it, the Shell continues normally: no penalty and no state change. The presentation (history line or modal) is B's choice.
+- A file that is not E-01..E-03 is submitted to Guardian as `EVIDENCE_ID_NONE`. Guardian judges it "증거로 인정되지 않음", and the Shell prints that result as one history line (the hook message, 6.6). It then prints exactly `다른 증거를 등록해 주세요.` as a history line. After it, the Shell continues normally: no penalty and no state change.
 
 ### 6.4 Automatic Unlock (decided 2026-11-19)
 
@@ -624,7 +632,7 @@ The hook interface (2.4) and function IDs are unchanged by this decision.
 ### 6.5 Final Note Viewer
 
 - The file is `Evidence/account_handover_note.txt` (story.md §6.4). B owns the path constant.
-- Opening the file with `cat` (or a B viewer command) shows a viewer the player must close explicitly. The close key is B's choice and is shown on screen.
+- Opening the file with `cat` (or a B viewer command) shows a viewer the player must close explicitly. The close key is `q`, and the viewer shows `q: 닫기` at the bottom.
 - Opening alone never returns from `shell_run()`.
 - Closing redraws the Shell screen with the current directory in `Evidence/` (the "Evidence 화면" in story.md §8.2), and then `shell_run()` returns `SHELL_EXIT_NOTE_CLOSED`. Whether the Shell waits for a key between the redraw and the return is an open item.
 - Opening the note requires Evidence access, so this return implies Guardian approval.
@@ -672,7 +680,7 @@ Applies to `submit_evidence` and `request_unlock`. `quit_requested` has no messa
 
 - `MSG_REGISTER_EVIDENCE`:
   - The ID is in `EVIDENCE_REQUIRED` → add it to the store if absent, reply `value = 1`. A resubmitted stored ID is also `1` and is not counted again.
-  - The ID is not in `EVIDENCE_REQUIRED` → reply `value = 0`.
+  - The ID is not in `EVIDENCE_REQUIRED` (including `EVIDENCE_ID_NONE`) → reply `value = 0` at once, with `data` = `증거로 인정되지 않음`. The ID is never added to the store.
 - `MSG_UNLOCK_REQUEST`: reply `1` if the store contains every `EVIDENCE_REQUIRED` ID, otherwise `0`. Each request is answered independently. The decision is recorded in the runtime log, and failures are counted (C-27).
 - `MSG_LOG_REQUEST`: send the entries, then `MSG_LOG_END`.
 - Requests are handled in arrival order, and replies are sent in that order. `MSG_FILE_CHANGED` and `MSG_ERROR` may appear between replies.
@@ -703,7 +711,9 @@ Shutdown:  Game ─SHUTDOWN─▶ Guardian exits                          (insid
 
 - Written only by the Guardian Process.
 - Each entry has time, event type, and target (C-31). Event types include start, stop, file created/modified/deleted, evidence accepted/rejected, unlock approved/denied, and error.
-- The line format inside `data` is C's choice and must be at most 127 bytes. A displays lines verbatim.
+- The file is `logs/guardian.log` (4.7). If `logs/` does not exist, Guardian creates it.
+- Each entry is one text line `[시각] 종류 내용` (time, event type, target or description).
+  - `시각` is the actual current time in KST, formatted `YYYY-MM-DD HH:MM:SS`. It is computed as in 5.3 (`t + FILESYSTEM_KST_OFFSET_SECONDS`, then `gmtime_r()`), without changing `TZ`. The same line, at most 127 bytes, is sent in `data` of `MSG_LOG_ENTRY`. A displays lines verbatim.
 
 ### 7.7 Socket Receivers (one reader per socket end)
 
@@ -754,6 +764,8 @@ Resource ownership:
 
 **Invariant:** when hooks are present, an ID is in the local registry **only if** Guardian has accepted it. Both stores use the same success criterion: a `REGISTER_RESULT` with `value = 1` for that ID.
 
+`EVIDENCE_ID_NONE` is never in either store.
+
 The reverse can happen: Guardian has an ID that B does not, if B's commit failed after acceptance. It is harmless because resubmission is idempotent (7.3) and the next attempt brings both stores together.
 
 ### 9.2 Registration Flow (Shell, B)
@@ -761,7 +773,16 @@ The reverse can happen: Guardian has an ID that B does not, if B's commit failed
 ```text
 Player: register FILE
  1. Resolve FILE → evidence ID.
-      none (not E-01..E-03, or unreadable/denied) → print "다른 증거를 등록해 주세요." → done
+      unreadable/denied (missing, not a regular file, or under Evidence/ while access is disabled)
+                → print "다른 증거를 등록해 주세요." → done (no hook call)
+      a readable file that is not E-01..E-03 → id = EVIDENCE_ID_NONE → step 1a
+ 1a. id == EVIDENCE_ID_NONE:
+      hooks == NULL or submit_evidence == NULL → print "다른 증거를 등록해 주세요." → done
+      r = hooks->submit_evidence(ctx, EVIDENCE_ID_NONE, msg, sizeof msg); print msg
+                (REFUSED: one line with Guardian's judgment "증거로 인정되지 않음")
+      r == SHELL_HOOK_REFUSED → print "다른 증거를 등록해 주세요." → done
+      r == SHELL_HOOK_FAILED  → done (as in step 4)
+      Nothing is committed in any case: evidence_register() is never called with EVIDENCE_ID_NONE.
  2. evidence_is_registered(id) == 1 → print "이미 등록된 증거입니다" (B wording) → done
  3. hooks == NULL or submit_evidence == NULL → evidence_register(id) → print result → step 5
  4. r = hooks->submit_evidence(ctx, id, msg, sizeof msg); print msg
@@ -859,7 +880,10 @@ Replies to requests (`REGISTER_RESULT`, `UNLOCK_RESULT`, `LOG_*`) go to the repl
    - The Game Monitor Thread calls `guardian_submit_evidence(id)`. A return of `-1` is fatal, and the result is FAILED.
 3. Result `REGISTER_RESULT(id)`:
    - `value = 1` → ACCEPTED.
-   - `value = 0` → REFUSED. This is non-fatal and indicates that `evidence_policy.h` differs between builds.
+   - `value = 0` → REFUSED, non-fatal. The message is one line containing Guardian's `message` (`증거로 인정되지 않음`).
+     - For `EVIDENCE_ID_NONE` this is the normal answer (9.2 step 1a).
+     - For an `EVIDENCE_REQUIRED` ID it indicates that `evidence_policy.h` differs between builds.
+   - `value = 1` for `EVIDENCE_ID_NONE` → protocol violation: set `UNAVAILABLE` (fatal), return FAILED.
 
 **`request_unlock()`:**
 1. If authorized → return ACCEPTED with "already approved". No IPC.
@@ -935,7 +959,8 @@ While the player is in the Shell between hooks, the revocation takes effect at t
 |---|---|---|---|---|
 | `guardian_start()` returns `-1` | Start failure | Never enabled | Print error to stderr, release resources | **No**, exit before the UI |
 | `guardian_submit_evidence()` returns `-1` | Fatal | Disable | `UNAVAILABLE`, hook FAILED | Yes |
-| `REGISTER_RESULT value = 0` | Non-fatal | Unchanged | Hook REFUSED, nothing committed | Yes |
+| `REGISTER_RESULT value = 0` (including the normal answer for `EVIDENCE_ID_NONE`) | Non-fatal | Unchanged | Hook REFUSED, nothing committed | Yes |
+| `REGISTER_RESULT value = 1` for `EVIDENCE_ID_NONE` | Fatal (protocol) | Disable | `UNAVAILABLE`, hook FAILED | Yes |
 | `guardian_request_unlock()` returns `-1` | Fatal | Disable | `UNAVAILABLE`, hook FAILED | Yes |
 | `UNLOCK_RESULT value = 0`, B incomplete | Defensive (not reachable with automatic unlock) | Stays disabled | Hook REFUSED | Yes |
 | `UNLOCK_RESULT value = 0`, B complete | Fatal (inconsistency) | Disable | `UNAVAILABLE`, hook FAILED | Yes |
@@ -1000,9 +1025,9 @@ While the player is in the Shell between hooks, the revocation takes effect at t
 
 ```text
 HOME ─(E at computer)─▶ SHELL
-HOME ─(shortcut key, undecided)─▶ INVESTIGATION (investigation notebook, A-13) ─▶ HOME
-SHELL: investigate (ls/cd/cat/stat); Evidence/ denied
-       register FILE ×n  → 9.2 (wrong file → "다른 증거를 등록해 주세요.")
+HOME ─(Tab)─▶ INVESTIGATION (investigation notebook, A-13) ─(Tab)─▶ HOME
+SHELL: investigate (ls/cd/cat/stat/timeline/relate); Evidence/ denied
+       register FILE ×n  → 9.2 (wrong file → Guardian "증거로 인정되지 않음" + "다른 증거를 등록해 주세요.")
        third accepted + committed → automatic request_unlock (6.4) → approved → access enabled in the hook
        exit              → HOME (access kept) → E → SHELL
        cat Evidence/account_handover_note.txt → viewer → close → Evidence screen
@@ -1033,7 +1058,8 @@ The accusation, verdict, endings, and retry are A-internal and use no other modu
 - [ ] Signals (Ctrl+C) are delivered to the main thread, not the Game Monitor Thread.
 - [ ] `game_shutdown()` stops and joins the Game Monitor Thread before `guardian_stop()`. No thread remains.
 - [ ] A `guardian_start()` failure path leaks nothing (fds, child).
-- [ ] Wrong-file registration prints `다른 증거를 등록해 주세요.` and changes nothing.
+- [ ] Wrong-file registration sends `EVIDENCE_ID_NONE`, prints Guardian's `증거로 인정되지 않음` and then `다른 증거를 등록해 주세요.`, and changes nothing (Guardian count unchanged).
+- [ ] With `TZ=UTC`, `timeline` lists files in KST time order. With access disabled, neither `timeline` nor `relate` shows anything under `Evidence/`.
 - [ ] E-01, E-02, E-03 each go: hook → `REGISTER_RESULT(1, same id)` → local commit.
 - [ ] A repeated registration stops at step 2 and makes no IPC.
 - [ ] Simulated reply timeout: nothing committed, Guardian `UNAVAILABLE`, access disabled, later hooks FAILED.
@@ -1054,17 +1080,19 @@ The accusation, verdict, endings, and retry are A-internal and use no other modu
 
 ---
 
-## 15. Open Items (need a decision)
+## 15. Open Items
 
-| # | Item | Decides |
+Items 1–5 and 7 were closed in r4 by the decisions in `docs/guide.md` §7 (2026-11-23).
+
+| # | Item | Status |
 |---|---|---|
-| 1 | Registration command name | B |
-| 2 | Note viewer close key; whether the Shell waits for a key after redrawing the Evidence screen | B with A |
-| 3 | Wrong-file message presentation | B |
-| 4 | Whether `stat` shows `atime` / `ctime` (5.4) | B with user |
-| 5 | The `HOME` shortcut key that opens the A-13 investigation notebook (`INVESTIGATION` state), and how that screen is closed | User (A) |
-| 6 | The development and demonstration access method for the runtime Guardian log (C-32). Chosen at implementation; it must not become a player-facing feature. | A |
-| 7 | `GUARDIAN_STOP_TIMEOUT_MS`, runtime log path, and log format | C |
+| 1 | Registration command name | **Decided:** `register FILE` (6.3) |
+| 2 | Note viewer close key; whether the Shell waits for a key after redrawing the Evidence screen | **Decided:** close key `q`, with `q: 닫기` shown at the bottom (6.5). **Open:** whether the Shell waits for a key after the redraw (B with A) |
+| 3 | Wrong-file message presentation | **Decided:** Guardian judges `EVIDENCE_ID_NONE` as `증거로 인정되지 않음`; the Shell prints the result as one line, then `다른 증거를 등록해 주세요.` (6.3, 9.2) |
+| 4 | Whether `stat` shows `atime` / `ctime` (5.4) | **Decided:** `mtime` only (5.4) |
+| 5 | The `HOME` shortcut key that opens the A-13 investigation notebook (`INVESTIGATION` state), and how that screen is closed | **Decided:** `Tab` opens it from `HOME`, and `Tab` closes it (1.4) |
+| 6 | The development and demonstration access method for the runtime Guardian log (C-32). Chosen at implementation; it must not become a player-facing feature. | **Open** (A) |
+| 7 | `GUARDIAN_STOP_TIMEOUT_MS`, runtime log path, and log format | **Decided:** 2000 ms, then `SIGKILL` (3.7); `logs/guardian.log` (4.7); one text line `[시각] 종류 내용` per entry (7.6) |
 
 ---
 
