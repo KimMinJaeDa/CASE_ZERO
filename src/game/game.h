@@ -3,9 +3,13 @@
 
 #include <ncurses.h>
 #include <stdbool.h>
+#include "shell.h"
 
 /* Input timeout used by the house screen loop (milliseconds). */
 #define GAME_INPUT_TIMEOUT_MS 100
+
+/* Case data root passed to filesystem_prepare_case() and shell_run() (interfaces.md 5.1, 6.1). */
+#define GAME_CASE_DIRECTORY "data/case01"
 
 /*
  * Process-level resources owned by the Game module.
@@ -15,9 +19,10 @@
  *         stdscr and all curses calls are valid only while ui_ready is true;
  *         they must not be used after game_shutdown().
  *
- * guardian_started / evidence_ready are reserved for the Guardian and
- * Evidence integration (docs/interfaces.md 12.1, 12.2). They stay false until
- * those APIs are connected.
+ * evidence_ready: evidence_init() succeeded; game_shutdown() calls
+ *                 evidence_cleanup() once (docs/interfaces.md 12.1, 12.2).
+ * guardian_started: reserved for the Guardian integration. It stays false
+ *                   until guardian_start() is connected.
  */
 typedef struct {
     SCREEN *screen;
@@ -36,7 +41,10 @@ void game_shutdown(GameContext *ctx);
 /* Return the signal number that requested termination, or 0 if none. */
 int game_quit_requested(void);
 
-/* Run the investigation shell with blocking input, then restore the game input timeout. */
-int game_run_shell(const char *case_directory);
+/*
+ * Run the investigation shell with the game's ShellHooks and blocking input,
+ * then restore the game input timeout. Returns shell_run()'s enum ShellExit.
+ */
+enum ShellExit game_run_shell(const char *case_directory);
 
 #endif

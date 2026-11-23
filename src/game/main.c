@@ -458,25 +458,48 @@ static void report_state_errors(void)
 }
 
 /*
- * State after shell_run() returns. The current Shell API returns 0 (exit)
- * or -1 (case root unusable), and both go back to HOME.
- * [Not connected] With the v3.0 Shell API (interfaces.md 6.1, development.md 4.4):
+ * State after shell_run() returns (interfaces.md 6.1, development.md 4.4):
  * SHELL_EXIT_NORMAL and SHELL_EXIT_ERROR -> HOME,
  * SHELL_EXIT_NOTE_CLOSED -> ACCUSATION, SHELL_EXIT_QUIT -> quit.
+ * A value outside enum ShellExit is not defined by the interface; it is
+ * handled like SHELL_EXIT_ERROR. ACCUSATION is not implemented yet (A-14),
+ * so resolve_state() records it and falls back to HOME.
  */
-static enum GameState state_after_shell(int shell_result)
+static enum GameState state_after_shell(enum ShellExit shell_result, bool *quit)
 {
-    (void)shell_result;
-    return STATE_HOME;
+    switch (shell_result) {
+    case SHELL_EXIT_NOTE_CLOSED: return STATE_ACCUSATION;
+    case SHELL_EXIT_QUIT:
+        *quit = true;
+        return STATE_HOME;
+    case SHELL_EXIT_NORMAL:
+    case SHELL_EXIT_ERROR:
+    default:
+        return STATE_HOME;
+    }
+}
+
+/* HOME status line after leaving the Shell; NULL keeps the current one. */
+static const wchar_t *shell_exit_message(enum ShellExit shell_result)
+{
+    switch (shell_result) {
+    case SHELL_EXIT_NORMAL: return L"컴퓨터에서 돌아왔습니다.";
+    case SHELL_EXIT_NOTE_CLOSED:
+    case SHELL_EXIT_QUIT: return NULL;
+    case SHELL_EXIT_ERROR:
+    default: return L"게임 데이터 폴더를 열지 못했습니다.";
+    }
 }
 
 /* SHELL: run the Shell with blocking input, then leave the state. */
-static enum GameState run_shell_state(void)
+static enum GameState run_shell_state(bool *quit)
 {
-    int shell_result = game_run_shell("data/case01");
-    status_message = shell_result == 0 ? L"컴퓨터에서 돌아왔습니다." : L"게임 데이터 폴더를 열지 못했습니다.";
-    draw_house(status_message);
-    return state_after_shell(shell_result);
+    enum ShellExit shell_result = game_run_shell(GAME_CASE_DIRECTORY);
+    enum GameState next = state_after_shell(shell_result, quit);
+    const wchar_t *message = shell_exit_message(shell_result);
+    if (message != NULL) status_message = message;
+    if (next == STATE_HOME && !*quit) draw_house(status_message);
+    return next;
 }
 
 /*
@@ -565,7 +588,7 @@ int main(void)
         state = resolved;
 
         if (state == STATE_SHELL) {
-            state = run_shell_state();
+            state = run_shell_state(&quit);
             continue;
         }
         /* STATE_HOME */

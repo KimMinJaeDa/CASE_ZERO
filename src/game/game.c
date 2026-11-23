@@ -6,6 +6,8 @@
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include "evidence.h"
+#include "filesystem.h"
 #include "shell.h"
 
 static volatile sig_atomic_t quit_signal = 0;
@@ -73,10 +75,14 @@ int game_init(GameContext *ctx)
         return -1;
     }
 
+    /* 2. Story times on case files (interfaces.md 5.1), before Guardian watches them. */
+    if (filesystem_prepare_case(GAME_CASE_DIRECTORY) < 0) {
+        perror("filesystem_prepare_case");
+        fprintf(stderr, "사건 데이터를 준비할 수 없습니다: %s\n", GAME_CASE_DIRECTORY);
+        return -1;
+    }
+
     /*
-     * 2. [Not connected] filesystem_prepare_case("data/case01") — interfaces.md 5.1.
-     *    On failure the game exits.
-     *
      * 3. [Not connected] guardian_start("data/case01/Evidence") — interfaces.md 3.1.
      *    This is the fork(); no thread exists yet, and the UI is not created.
      *    On failure print the error and exit before the UI (11.2); guardian_stop() is not called.
@@ -90,11 +96,15 @@ int game_init(GameContext *ctx)
     }
     ctx->signals_ready = true;
 
+    /* 5. Local evidence registry (interfaces.md 4.1). */
+    if (evidence_init() < 0) {
+        fprintf(stderr, "증거 관리 모듈을 초기화할 수 없습니다.\n");
+        game_shutdown(ctx);
+        return -1;
+    }
+    ctx->evidence_ready = true;
+
     /*
-     * 5. [Not connected] evidence_init() — interfaces.md 4.1.
-     *    On failure call game_shutdown(ctx) and return -1.
-     *    On success set ctx->evidence_ready = true.
-     *
      * 6. Evidence access stays disabled by default; no call is needed (interfaces.md 6.2 rule 1).
      *
      * 7. [Not connected] Create the Game Monitor Thread (A-22) with all signals
@@ -113,15 +123,23 @@ void game_shutdown(GameContext *ctx)
 {
     if (ctx == NULL) return;
 
+    /* interfaces.md 12.2 order (v3.0 r3). */
+
+    /* 1. Evidence access off. 0 is always a valid argument, so it cannot fail. */
+    (void)shell_set_evidence_access(0);
+
     /*
-     * interfaces.md 12.2 order (v3.0 r3):
-     * 1. [Not connected] shell_set_evidence_access(0)
      * 2. [Not connected] If the Game Monitor Thread was created: stop request (A-25),
      *    then pthread_join() (A-26), before guardian_stop().
      * 3. [Not connected] if (ctx->guardian_started) { guardian_stop(); ctx->guardian_started = false; }
      *    (also when Guardian is UNAVAILABLE)
-     * 4. [Not connected] if (ctx->evidence_ready) { evidence_cleanup(); ctx->evidence_ready = false; }
      */
+
+    /* 4. Local evidence registry. */
+    if (ctx->evidence_ready) {
+        evidence_cleanup();
+        ctx->evidence_ready = false;
+    }
 
     /* 5. ncurses shutdown (endwin, delscreen). */
     ui_shutdown(ctx);
@@ -134,11 +152,66 @@ int game_quit_requested(void)
     return (int)quit_signal;
 }
 
-int game_run_shell(const char *case_directory)
+/*
+ * ShellHooks (interfaces.md 6.6, 10.6). Hooks run on the main thread inside
+ * shell_run() and never call curses; B prints the message.
+ */
+
+/* Copy text into the Shell's buffer, truncated at a UTF-8 character boundary. */
+static void write_hook_message(char *message, size_t message_size, const char *text)
 {
-    /* The shell reads lines with getnstr(), which needs blocking input. */
+    if (message == NULL || message_size == 0) return;
+    size_t length = strlen(text);
+    if (length > message_size - 1) {
+        length = message_size - 1;
+        /* Back up over continuation bytes so no character is cut in half. */
+        while (length > 0 && ((unsigned char)text[length] & 0xC0) == 0x80) --length;
+    }
+    memcpy(message, text, length);
+    message[length] = '\0';
+}
+
+/*
+ * Guardian is not connected yet (A-18 to A-26). Until then both requests fail
+ * without committing anything, the same way as the UNAVAILABLE state (10.4).
+ * [Not connected] A-19 replaces these with the Game Monitor Thread request path (10.3, 10.6).
+ */
+static const char HOOK_GUARDIAN_NOT_CONNECTED[] = "Guardian이 아직 연결되지 않았습니다.";
+
+static int hook_submit_evidence(void *context, const char *evidence_id,
+                                char *message, size_t message_size)
+{
+    (void)context;
+    (void)evidence_id;
+    write_hook_message(message, message_size, HOOK_GUARDIAN_NOT_CONNECTED);
+    return SHELL_HOOK_FAILED;
+}
+
+static int hook_request_unlock(void *context, char *message, size_t message_size)
+{
+    (void)context;
+    write_hook_message(message, message_size, HOOK_GUARDIAN_NOT_CONNECTED);
+    return SHELL_HOOK_FAILED;
+}
+
+static int hook_quit_requested(void *context)
+{
+    (void)context;
+    return game_quit_requested() != 0;
+}
+
+static const ShellHooks game_shell_hooks = {
+    .context = NULL,
+    .submit_evidence = hook_submit_evidence,
+    .request_unlock = hook_request_unlock,
+    .quit_requested = hook_quit_requested,
+};
+
+enum ShellExit game_run_shell(const char *case_directory)
+{
+    /* The shell reads lines with getnstr(), which needs blocking input (interfaces.md 6.1 rule 2). */
     timeout(-1);
-    int result = shell_run(case_directory);
+    enum ShellExit result = (enum ShellExit)shell_run(case_directory, &game_shell_hooks);
     timeout(GAME_INPUT_TIMEOUT_MS);
     /*
      * [Not connected] After shell_run() returns, apply any access revocation
