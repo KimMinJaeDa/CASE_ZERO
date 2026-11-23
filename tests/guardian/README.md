@@ -1,0 +1,38 @@
+# C4 파일 감시 단독 테스트
+
+저장소 루트에서 실행한다. 실제 사건 파일은 사용하지 않으며, 테스트는 임시 폴더를 생성하고 정상 종료 시 제거한다.
+
+```bash
+build_dir=$(mktemp -d)
+gcc -std=c11 -Wall -Wextra -Wpedantic -Werror -O2 -pthread -Isrc/guardian src/guardian/monitor.c tests/guardian/test_monitor.c -o "$build_dir/test_monitor"
+timeout 20s "$build_dir/test_monitor"
+```
+
+## 검증 범위
+
+- 생성, 수정, 삭제, 이름 변경 이벤트와 읽기 무시
+- 이벤트 없는 상태 및 결과 파이프 포화 상태에서 종료
+- 시작·종료 50회 및 시작 실패 50회 후 FD·스레드 수 복원
+- FD 제한으로 초기화 도중 실패했을 때 정리
+- 감시 대상 삭제 및 긴 이름 오류의 전달, 스레드 종료 상태 확인
+
+## C 내부 연동 계약
+
+- monitor_start는 Guardian의 fork 이후 자식에서 호출한다. 테스트에서는 단독 프로세스에서 호출한다.
+- monitor_event_fd의 FD는 빌려 쓰는 값이다. 직접 읽거나 닫지 않고 poll에 사용한다.
+- monitor_next_event는 1일 때만 출력이 유효하다. 0은 아직 없음, -1은 오류 또는 감시 종료이며 errno를 확인한다.
+- 이벤트 수신과 monitor_stop은 하나의 소유 스레드에서 직렬로 수행한다.
+- monitor_stop은 종료 요청 → 깨우기 → join → FD 정리 순서다. 포인터가 NULL이면 이미 해제된 상태다. 오류 시 포인터가 남아 있으면 해제되지 않았으므로 유지해야 한다.
+- 스레드 종료만으로 파이프 FD에 EOF가 생기지 않는다. 처리기는 유한한 poll 대기 후에도 monitor_next_event를 호출해 종료 상태를 확인해야 한다.
+- MONITOR_ERROR 수신이나 감시 종료는 Guardian의 MONITOR 오류로 변환한다. 감시 중단 후에도 인증 IPC는 계속 제공한다.
+- 이벤트 종류는 내부 enum이다. IPC 전송 시 GuardianFileChange/GuardianErrorCode로 명시적으로 변환해야 한다.
+- 대상 폴더 바로 아래 항목만 감시한다. 하위 폴더 내부는 재귀 감시하지 않는다.
+- 이름 변경은 삭제·생성으로 전달한다. 읽기와 atime 변경은 감시하지 않는다. 이벤트 개수는 고정되지 않는다.
+- 감시 큐 오버플로, 감시 대상 소실, 127바이트를 넘는 이름은 감시 오류로 처리한다.
+- 이 모듈은 IPC 소켓, ncurses, 증거 등록, 해금 정책, 런타임 로그를 구현하지 않는다.
+
+## 현재 상태
+
+단독 모듈 컴파일·테스트 완료. 기존 게임 make 빌드 통과.
+Guardian IPC 처리기와의 연결 및 MSG_FILE_CHANGED/MSG_ERROR 전달 테스트는 아직 수행하지 않았다.
+루트 Makefile은 변경하지 않았으므로 현재 게임 빌드에는 monitor.c가 포함되지 않는다.
