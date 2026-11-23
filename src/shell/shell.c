@@ -3,6 +3,7 @@
 #include "shell.h"
 #include "filesystem.h"
 #include "evidence.h"
+#include "timeline.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -67,6 +68,27 @@ typedef enum {
 
 /* Evidence access state (game-internal, never changes Linux permissions). */
 static int evidence_access_enabled;
+
+/* Case directory of the running shell_run() call (for timeline). */
+static const char *shell_case_directory = "";
+
+#define TIMELINE_CAPACITY 128
+
+/* What two registered pieces of evidence say together (relate command). */
+typedef struct {
+    const char *first;
+    const char *second;
+    const char *text;
+} EvidenceRelation;
+
+static const EvidenceRelation EVIDENCE_RELATIONS[] = {
+    { "E-01", "E-02",
+      "21:48 Evidence 접근 실패 직후 21:52에 보고서가 수정되었다. 두 기록 모두 minho 계정이 로그인해 있던 시간이다." },
+    { "E-01", "E-03",
+      "21:48 Evidence 접근 시도는 21:28 비밀번호로 들어온 누군가가 집 안에 있던 시간(21:28~22:05)에 일어났다." },
+    { "E-02", "E-03",
+      "21:52 보고서 수정은 21:28 비밀번호로 들어온 누군가가 집 안에 있던 시간(21:28~22:05)에 일어났다." },
+};
 
 static bool path_is_evidence(const char *normalized)
 {
@@ -757,15 +779,15 @@ static int registered_count(void)
     return count;
 }
 
-/* Map a file to its evidence ID; NULL if it is not evidence or cannot be read. */
+/* Map a file to its evidence ID (9.2 step 1): E-xx, EVIDENCE_ID_NONE for a readable
+   file that is not evidence, or NULL if the file is missing or not a regular file. */
 static const char *resolve_evidence(int root_fd, const char *cwd, const char *requested)
 {
     char normalized[PATH_CAP];
     if (!normalize_path(cwd, requested, normalized, sizeof(normalized))) return NULL;
-    const char *id = NULL;
+    const char *id = EVIDENCE_ID_NONE;
     for (size_t i = 0; i < sizeof(EVIDENCE_FILES) / sizeof(EVIDENCE_FILES[0]); ++i)
         if (strcmp(normalized, EVIDENCE_FILES[i].path) == 0) id = EVIDENCE_FILES[i].id;
-    if (!id) return NULL;
 
     char parent[PATH_CAP];
     const char *filename;
@@ -791,6 +813,22 @@ static ShellAction register_evidence(int root_fd, const char *cwd, const char *r
     const char *id = resolve_evidence(root_fd, cwd, requested);
     if (!id) {
         history_add(history, WRONG_EVIDENCE_MESSAGE);
+        return ACTION_CONTINUE;
+    }
+    if (strcmp(id, EVIDENCE_ID_NONE) == 0) {
+        /* 9.2 step 1a: Guardian judges the file; nothing is ever committed. */
+        if (!hooks || !hooks->submit_evidence) {
+            history_add(history, WRONG_EVIDENCE_MESSAGE);
+            return ACTION_CONTINUE;
+        }
+        char message[SHELL_HOOK_MESSAGE_MAX];
+        message[0] = '\0';
+        show_status(cwd, history, "Guardian 확인 중...");
+        int result = hooks->submit_evidence(hooks->context, EVIDENCE_ID_NONE, message,
+                                            sizeof(message));
+        add_hook_message(history, message);
+        if (quit_now(hooks)) return ACTION_QUIT;
+        if (result == SHELL_HOOK_REFUSED) history_add(history, WRONG_EVIDENCE_MESSAGE);
         return ACTION_CONTINUE;
     }
     if (evidence_is_registered(id) == 1) {
@@ -870,7 +908,7 @@ static ShellAction view_final_note(int root_fd, char *cwd, History *history,
              line = strtok_r(NULL, "\n", &save))
             mvaddstr(row++, 6, line);
         mvhline(LINES - 3, 4, '-', COLS - 8);
-        mvaddstr(LINES - 2, 4, "[q] 메모 닫기");
+        mvaddstr(LINES - 2, 4, "q: 닫기");
         refresh();
         int key = getch();
         if (quit_now(hooks)) return ACTION_QUIT;
@@ -885,6 +923,42 @@ static ShellAction view_final_note(int root_fd, char *cwd, History *history,
     getch();
     if (quit_now(hooks)) return ACTION_QUIT;
     return ACTION_NOTE_CLOSED;
+}
+
+/* timeline: case files in mtime order, KST (6.1 rule 7). */
+static void show_timeline(History *history)
+{
+    TimelineEntry entries[TIMELINE_CAPACITY];
+    int count = timeline_build(shell_case_directory, evidence_access_enabled, entries,
+                               TIMELINE_CAPACITY);
+    if (count < 0) {
+        print_error(history, "timeline", ".");
+        return;
+    }
+    history_add(history, "수정 시간 순 파일 목록 (KST)");
+    for (int i = 0; i < count; ++i) {
+        char when[40];
+        timeline_format_kst(entries[i].modified, when, sizeof(when));
+        history_printf(history, "%s  %s", when, entries[i].path);
+    }
+    if (count == 0) history_add(history, "(empty)");
+}
+
+/* relate: relations between registered evidence (6.1 rule 7). */
+static void show_relations(History *history)
+{
+    if (registered_count() < 2) {
+        history_add(history, "증거를 두 개 이상 등록하면 관계를 볼 수 있습니다.");
+        return;
+    }
+    history_add(history, "등록된 증거 사이의 관계");
+    for (size_t i = 0; i < sizeof(EVIDENCE_RELATIONS) / sizeof(EVIDENCE_RELATIONS[0]); ++i) {
+        const EvidenceRelation *relation = &EVIDENCE_RELATIONS[i];
+        if (evidence_is_registered(relation->first) == 1 &&
+            evidence_is_registered(relation->second) == 1)
+            history_printf(history, "%s - %s: %s", relation->first, relation->second,
+                           relation->text);
+    }
 }
 
 static ShellAction execute_command(int root_fd, char *cwd, const char *input, History *history,
@@ -923,7 +997,8 @@ static ShellAction execute_command(int root_fd, char *cwd, const char *input, Hi
 
     if (strcmp(command, "help") == 0) {
         if (!require_count(&args, 1, 1, "help", history)) return ACTION_CONTINUE;
-        history_add(history, "ls [-a] [DIR]  cd [DIR]  pwd  cat FILE  stat FILE  " REGISTER_COMMAND " FILE");
+        history_add(history, "ls [-a] [DIR]  cd [DIR]  pwd  cat FILE  stat FILE");
+        history_add(history, "timeline  relate  " REGISTER_COMMAND " FILE");
         history_add(history, "clear  help  exit  |  quote paths with 'single' or \"double\" quotes");
     } else if (strcmp(command, "pwd") == 0) {
         if (!require_count(&args, 1, 1, "pwd", history)) return ACTION_CONTINUE;
@@ -964,6 +1039,12 @@ static ShellAction execute_command(int root_fd, char *cwd, const char *input, Hi
     } else if (strcmp(command, "stat") == 0) {
         if (!require_count(&args, 2, 2, "stat FILE", history)) return ACTION_CONTINUE;
         stat_file(root_fd, cwd, args.values[1], history);
+    } else if (strcmp(command, "timeline") == 0) {
+        if (!require_count(&args, 1, 1, "timeline", history)) return ACTION_CONTINUE;
+        show_timeline(history);
+    } else if (strcmp(command, "relate") == 0) {
+        if (!require_count(&args, 1, 1, "relate", history)) return ACTION_CONTINUE;
+        show_relations(history);
     } else if (strcmp(command, REGISTER_COMMAND) == 0) {
         if (!require_count(&args, 2, 2, REGISTER_COMMAND " FILE", history)) return ACTION_CONTINUE;
         return register_evidence(root_fd, cwd, args.values[1], hooks, history);
@@ -985,6 +1066,7 @@ int shell_run(const char *case_directory, const ShellHooks *hooks)
 {
     int root_fd = open_case_root(case_directory);
     if (root_fd < 0) return SHELL_EXIT_ERROR;
+    shell_case_directory = case_directory;
     int shell_root = dup(root_fd);
     close(root_fd);
     if (shell_root < 0) return SHELL_EXIT_ERROR;

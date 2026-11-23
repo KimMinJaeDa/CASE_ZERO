@@ -15,6 +15,7 @@ typedef struct {
 
 /*
  * Collect every regular file under case_directory, sorted oldest first by mtime
+ * (paths with any component starting with '.' are skipped)
  * (ties sorted by path). Evidence/ is skipped unless include_evidence is nonzero.
  * Writes at most capacity entries; returns the number written, or -1 on error.
  */
