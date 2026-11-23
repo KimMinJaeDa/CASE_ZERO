@@ -584,7 +584,7 @@ Rules:
 5. Player commands are `ls [-a]`, `cd`, `pwd`, `cat`, `stat`, `timeline`, `relate`, `help`, `clear`, `exit`, and the registration command `register` (6.3). There is no unlock command: unlock is automatic (6.4). `ps`, `kill`, and `accuse` do not exist.
 6. Before calling `submit_evidence` or `request_unlock`, the Shell should show a short status line (for example "Guardian 확인 중...") and `refresh()`, because the hook can block for up to A's reply timeout (10.3).
 7. `timeline` and `relate` take no arguments.
-   - `timeline` lists case files in time order, using only each file's `mtime`, shown in KST (5.3). Hidden files (names beginning with `.`) are not listed.
+   - `timeline` lists case files in time order, using only each file's `mtime`, shown in KST (5.3). A file is not listed if any component of its path begins with `.`, so files inside hidden directories are excluded too.
    - `relate` shows the relations between registered evidence (IDs with `evidence_is_registered() == 1`). With fewer than two registered, it prints one notice line (wording is B's choice).
    - Both follow the Evidence access rules of 6.2: while access is disabled they never list, read, or reveal anything under `Evidence/`. They use no hook and no other module's API (Timeline is B-internal, 1.2).
 
