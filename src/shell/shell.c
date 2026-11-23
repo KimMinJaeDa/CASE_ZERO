@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #define _GNU_SOURCE
 #include "shell.h"
+#include "filesystem.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -479,12 +480,14 @@ static void permission_string(mode_t mode, char out[11])
     out[10] = '\0';
 }
 
-static void format_time_value(time_t value, char out[32])
+/* Story times are shown in KST under any host TZ (interfaces.md 5.3). */
+static void format_time_value(time_t value, char out[40])
 {
     struct tm tm_value;
-    if (!localtime_r(&value, &tm_value) ||
-        !strftime(out, 32, "%Y-%m-%d %H:%M:%S", &tm_value))
-        snprintf(out, 32, "unavailable");
+    time_t shifted = value + FILESYSTEM_KST_OFFSET_SECONDS;
+    if (!gmtime_r(&shifted, &tm_value) ||
+        !strftime(out, 40, "%Y-%m-%d %H:%M:%S KST", &tm_value))
+        snprintf(out, 40, "?");
 }
 
 static void stat_file(int root_fd, const char *cwd, const char *requested, History *history)
@@ -509,7 +512,7 @@ static void stat_file(int root_fd, const char *cwd, const char *requested, Histo
         print_error(history, "stat", requested);
         return;
     }
-    char permissions[11], accessed[32], modified[32], changed[32];
+    char permissions[11], accessed[40], modified[40], changed[40];
     permission_string(st.st_mode, permissions);
     format_time_value(st.st_atime, accessed);
     format_time_value(st.st_mtime, modified);
