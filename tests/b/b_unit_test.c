@@ -7,14 +7,17 @@
  *       src/timeline/timeline.c -o /tmp/b_unit_test
  *   TZ=UTC /tmp/b_unit_test
  *
- * It copies data/case01 to a temporary directory first, so the real data is not touched.
+ * It copies data/case01 into a fresh mkdtemp directory, so the real data is not touched,
+ * and removes that directory on every exit path.
  */
-#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
 
+#include <ftw.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "evidence.h"
 #include "filesystem.h"
@@ -28,13 +31,55 @@ static int failures;
         else { printf("FAIL  %s\n", name); ++failures; }        \
     } while (0)
 
+static int remove_entry(const char *path, const struct stat *st, int flag, struct FTW *ftw)
+{
+    (void)st; (void)flag; (void)ftw;
+    if (remove(path) != 0) {
+        perror(path);
+        return -1;
+    }
+    return 0;
+}
+
+/* Remove the temporary tree; returns 0 on success, -1 if anything was left behind. */
+static int remove_tree(const char *dir)
+{
+    return nftw(dir, remove_entry, 16, FTW_DEPTH | FTW_PHYS) == 0 ? 0 : -1;
+}
+
+static int run_tests(const char *copy);
+
 int main(void)
 {
-    const char *copy = "/tmp/b_unit_case01";
-    if (system("rm -rf /tmp/b_unit_case01 && cp -a data/case01 /tmp/b_unit_case01") != 0) {
-        puts("FAIL  cannot copy data/case01 (run from the repository root)");
+    const char *base = getenv("TMPDIR");
+    if (!base || !*base) base = "/tmp";
+    char tmpdir[512];
+    int n = snprintf(tmpdir, sizeof(tmpdir), "%s/b_unit_XXXXXX", base);
+    if (n < 0 || (size_t)n >= sizeof(tmpdir) || !mkdtemp(tmpdir)) {
+        perror("FAIL  mkdtemp");
         return 1;
     }
+
+    char copy[600], command[1400];
+    snprintf(copy, sizeof(copy), "%s/case01", tmpdir);
+    snprintf(command, sizeof(command), "cp -a data/case01 '%s'", copy);
+    int result;
+    if (strchr(tmpdir, '\'') || system(command) != 0) {
+        puts("FAIL  cannot copy data/case01 (run from the repository root)");
+        result = 1;
+    } else {
+        result = run_tests(copy);
+    }
+
+    if (remove_tree(tmpdir) != 0) {
+        printf("FAIL  cannot remove %s\n", tmpdir);
+        result = 1;
+    }
+    return result;
+}
+
+static int run_tests(const char *copy)
+{
 
     /* Evidence registry (B-21~B-26) */
     CHECK(evidence_register("E-01") == -1, "register before init fails");
@@ -55,7 +100,9 @@ int main(void)
     /* Case file times (B-18): KST regardless of TZ */
     CHECK(filesystem_prepare_case(copy) == 0, "filesystem_prepare_case");
     struct stat st;
-    CHECK(stat("/tmp/b_unit_case01/Documents/hangyeol_access_record.txt", &st) == 0 &&
+    char record[700];
+    snprintf(record, sizeof(record), "%s/Documents/hangyeol_access_record.txt", copy);
+    CHECK(stat(record, &st) == 0 &&
           st.st_mtime == 1794574200, "access record mtime = 2026-11-13 21:50 KST (1794574200)");
     CHECK(filesystem_prepare_case("/nonexistent") == -1, "missing case directory fails");
 
