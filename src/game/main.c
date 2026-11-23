@@ -388,7 +388,9 @@ static const wchar_t *status_message = L"집 안을 둘러보세요.";
 /* States whose screen and input exist. */
 static bool state_implemented(enum GameState state)
 {
-    return state == STATE_HOME || state == STATE_INVESTIGATION || state == STATE_SHELL;
+    return state == STATE_HOME || state == STATE_INVESTIGATION || state == STATE_SHELL ||
+           state == STATE_ACCUSATION || state == STATE_ENDING_CLOSED ||
+           state == STATE_ENDING_UNRESOLVED;
 }
 
 /*
@@ -526,6 +528,168 @@ static void report_state_errors(void)
 }
 
 /*
+ * A-14: suspect selection (ACCUSATION). Suspects are listed in 가나다 order
+ * so the list does not point at the culprit. The arrow keys move the cursor,
+ * Enter asks "확실합니까?", and the answer is chosen with the arrow keys
+ * (아니오 first) and Enter. Q is ignored; the state is left only by a
+ * confirmed choice (development.md 4.4).
+ */
+typedef struct {
+    const wchar_t *name;
+    const wchar_t *name_object;  /* name with the object particle 을/를 */
+    bool culprit;
+} Suspect;
+
+static const Suspect suspects[] = {
+    { L"강민호", L"강민호를", false },
+    { L"김성윤", L"김성윤을", true },
+    { L"최형우", L"최형우를", false },
+};
+
+#define SUSPECT_COUNT ((int)COUNT_OF(suspects))
+
+static struct {
+    int cursor;         /* index into suspects[] */
+    bool confirming;    /* the "확실합니까?" question is shown */
+    bool confirm_yes;   /* 예 is highlighted (starts at 아니오) */
+} accusation;
+
+/* A-15: the verdict is whether the confirmed suspect is 김성윤 (story.md 8.2). */
+static enum GameState accusation_verdict(int suspect)
+{
+    return suspects[suspect].culprit ? STATE_ENDING_CLOSED : STATE_ENDING_UNRESOLVED;
+}
+
+static bool screen_too_small(void)
+{
+    if (LINES >= SCREEN_MIN_ROWS && COLS >= SCREEN_MIN_COLS) return false;
+    erase();
+    mvaddwstr(0, 0, L"터미널 창을 최소 100x30 크기로 키워 주세요.");
+    refresh();
+    return true;
+}
+
+static void draw_accusation(void)
+{
+    if (screen_too_small()) return;
+    erase();
+    mvaddwstr(0, 3, L"CASE 01");
+    mvaddwstr(0, 13, L"범인 지목");
+    mvaddwstr(2, 4, L"범인을 지목하세요.");
+    for (int i = 0; i < SUSPECT_COUNT; ++i) {
+        if (i == accusation.cursor) mvaddwstr(4 + i, 4, L">");
+        mvaddwstr(4 + i, 6, suspects[i].name);
+    }
+    if (accusation.confirming) {
+        mvprintw(8, 4, "%ls 범인으로 지목합니다. 확실합니까?", suspects[accusation.cursor].name_object);
+        mvaddwstr(10, 8, accusation.confirm_yes ? L"[예]    아니오" : L" 예    [아니오]");
+        mvaddwstr(ROW_CONTROLS, 4, L"←→ 선택     Enter 확인");
+    } else {
+        mvaddwstr(ROW_CONTROLS, 4, L"↑↓ 선택     Enter 지목");
+    }
+    refresh();
+}
+
+/* A-16: endings. The text is A's (guide.md 7장); facts follow story.md 2.4, 4.2 and 5. */
+static const wchar_t *const ending_closed_lines[] = {
+    L"김성윤은 한결데이터의 고객 정보 12만 건 유출을 숨긴 보안팀장이었다.",
+    L"김재윤이 그 사실을 보고서에 기록하자, 그는 내용을 빼라고 압박했다.",
+    L"11월 13일 밤, 김성윤은 김재윤에게 받은 현관 비밀번호로 집에 들어왔다.",
+    L"점검 과정에서 알게 된 강민호 계정으로 컴퓨터에 로그인해 의심을 민호에게 돌렸다.",
+    L"21:50에는 회사 출입기록을 고쳐 23:10 퇴근 기록으로 알리바이를 만들었고,",
+    L"21:52에는 보고서에서 유출 관련 내용을 지웠다.",
+    L"Evidence의 메모는 그가 강민호 계정과 현관 비밀번호를 알고 있었다는 사실을 보여 준다.",
+    L"",
+    L"흩어진 디지털 증거를 맞춰 사건의 진상을 밝혀냈다.",
+};
+
+/* The wrong ending never names the real culprit (story.md 8.2). */
+static const wchar_t *const ending_unresolved_lines[] = {
+    L"지목한 인물로는 기록에 남은 모순이 설명되지 않는다.",
+    L"사건은 미해결로 남았다.",
+    L"",
+    L"수집한 증거를 다시 살펴보자.",
+};
+
+static void draw_ending(enum GameState state)
+{
+    if (screen_too_small()) return;
+    erase();
+    bool closed = state == STATE_ENDING_CLOSED;
+    const wchar_t *const *lines = closed ? ending_closed_lines : ending_unresolved_lines;
+    size_t count = closed ? COUNT_OF(ending_closed_lines) : COUNT_OF(ending_unresolved_lines);
+    mvaddwstr(0, 3, L"CASE 01");
+    mvaddwstr(2, 4, closed ? L"CASE CLOSED" : L"CASE UNRESOLVED");
+    for (size_t i = 0; i < count; ++i) mvaddwstr(4 + (int)i, 4, lines[i]);
+    mvaddwstr(ROW_CONTROLS, 4, closed ? L"Enter 게임 종료" : L"Enter 다시 추리하기");
+    refresh();
+}
+
+/* Enter (or the keypad Enter) confirms on the accusation and ending screens. */
+static bool is_enter_key(int key)
+{
+    return key == '\n' || key == '\r' || key == KEY_ENTER;
+}
+
+/* Show the selection list again, with no question open. Retry keeps the cursor. */
+static enum GameState enter_accusation(void)
+{
+    accusation.confirming = false;
+    accusation.confirm_yes = false;
+    draw_accusation();
+    return STATE_ACCUSATION;
+}
+
+static enum GameState accusation_handle_key(int key)
+{
+    if (key == KEY_RESIZE || LINES < SCREEN_MIN_ROWS || COLS < SCREEN_MIN_COLS) {
+        draw_accusation();
+        return STATE_ACCUSATION;
+    }
+    if (accusation.confirming) {
+        if (key == KEY_LEFT || key == KEY_RIGHT) {
+            accusation.confirm_yes = !accusation.confirm_yes;
+        } else if (is_enter_key(key)) {
+            if (accusation.confirm_yes) {
+                enum GameState ending = accusation_verdict(accusation.cursor);
+                draw_ending(ending);
+                return ending;
+            }
+            accusation.confirming = false;  /* 아니오: back to the list */
+        } else {
+            return STATE_ACCUSATION;
+        }
+    } else if (key == KEY_UP) {
+        accusation.cursor = (accusation.cursor + SUSPECT_COUNT - 1) % SUSPECT_COUNT;
+    } else if (key == KEY_DOWN) {
+        accusation.cursor = (accusation.cursor + 1) % SUSPECT_COUNT;
+    } else if (is_enter_key(key)) {
+        accusation.confirming = true;
+        accusation.confirm_yes = false;
+    } else {
+        return STATE_ACCUSATION;
+    }
+    draw_accusation();
+    return STATE_ACCUSATION;
+}
+
+/* ENDING_CLOSED: Enter ends the game. ENDING_UNRESOLVED: Enter retries (story.md 8.2). */
+static enum GameState ending_handle_key(enum GameState state, int key, bool *quit)
+{
+    if (key == KEY_RESIZE || LINES < SCREEN_MIN_ROWS || COLS < SCREEN_MIN_COLS) {
+        draw_ending(state);
+        return state;
+    }
+    if (!is_enter_key(key)) return state;
+    if (state == STATE_ENDING_CLOSED) {
+        *quit = true;
+        return state;
+    }
+    /* Retry keeps evidence, authorization and investigation progress (interfaces.md 11.1 rule 4). */
+    return enter_accusation();
+}
+
+/*
  * State after shell_run() returns (interfaces.md 6.1, development.md 4.4):
  * SHELL_EXIT_NORMAL and SHELL_EXIT_ERROR -> HOME,
  * SHELL_EXIT_NOTE_CLOSED -> ACCUSATION, SHELL_EXIT_QUIT -> quit.
@@ -568,6 +732,7 @@ static enum GameState run_shell_state(bool *quit)
     enum GameState next = state_after_shell(shell_result, quit);
     const wchar_t *message = shell_exit_message(shell_result);
     if (message != NULL) status_message = message;
+    if (next == STATE_ACCUSATION) return enter_accusation();
     if (next == STATE_HOME && !*quit) draw_house(status_message);
     return next;
 }
@@ -668,8 +833,13 @@ int main(void)
         }
         int key = getch();
         if (key == ERR) continue;
-        if (state == STATE_INVESTIGATION) state = notebook_handle_key(key);
-        else state = home_handle_key(key, &quit);  /* STATE_HOME */
+        switch (state) {
+        case STATE_INVESTIGATION: state = notebook_handle_key(key); break;
+        case STATE_ACCUSATION: state = accusation_handle_key(key); break;
+        case STATE_ENDING_CLOSED:
+        case STATE_ENDING_UNRESOLVED: state = ending_handle_key(state, key, &quit); break;
+        default: state = home_handle_key(key, &quit); break;  /* STATE_HOME */
+        }
     }
 
     game_shutdown(&ctx);
