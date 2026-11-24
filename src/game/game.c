@@ -147,16 +147,23 @@ void game_shutdown(GameContext *ctx)
     /*
      * 2. Game Monitor Thread: stop request (A-25), then pthread_join() (A-26).
      *    It must be gone before guardian_stop() closes the socket it polls.
+     *    If pthread_join() fails the thread may still be running: keep the
+     *    flag so a later game_shutdown() retries the join, and skip step 3.
      */
     if (ctx->monitor_started) {
         if (game_monitor_stop() < 0) {
             fprintf(stderr, "Guardian 감시 스레드를 종료할 수 없습니다.\n");
+        } else {
+            ctx->monitor_started = false;
         }
-        ctx->monitor_started = false;
     }
 
-    /* 3. Guardian Process: SHUTDOWN, reap, SIGKILL after the timeout (C). Also when UNAVAILABLE. */
-    if (ctx->guardian_started) {
+    /*
+     * 3. Guardian Process: SHUTDOWN, reap, SIGKILL after the timeout (C). Also when UNAVAILABLE.
+     *    Only after the join succeeded. Otherwise guardian_started stays set for
+     *    a retry; if the process exits first, the child sees EOF and exits (3.8 rule 3).
+     */
+    if (ctx->guardian_started && !ctx->monitor_started) {
         guardian_stop();
         ctx->guardian_started = false;
     }

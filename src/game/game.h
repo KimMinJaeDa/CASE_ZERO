@@ -27,8 +27,11 @@
  *                 evidence_cleanup() once (docs/interfaces.md 12.1, 12.2).
  * guardian_started: guardian_start() succeeded; game_shutdown() calls
  *                   guardian_stop() once, after the monitor thread is joined.
+ *                   Stays set (guardian_stop() is skipped) while the join fails.
  * monitor_started: game_monitor_start() succeeded; game_shutdown() stops and
  *                  joins the thread before guardian_stop() (12.2 steps 2-3).
+ *                  Cleared only when the join succeeds, so a repeated
+ *                  game_shutdown() retries it.
  */
 typedef struct {
     SCREEN *screen;
