@@ -1,0 +1,7 @@
+2026-11-12 08:55:10  LOGIN   user=jaeyoon  terminal=local
+2026-11-12 23:58:41  LOGOUT  user=jaeyoon
+2026-11-13 09:02:33  LOGIN   user=jaeyoon  terminal=local
+2026-11-13 21:15:02  LOCK    user=jaeyoon
+2026-11-13 21:47:18  LOGIN   user=minho    terminal=local
+2026-11-13 21:52:40  MODIFY  user=minho    file=Documents/audit_draft.txt
+2026-11-13 21:55:07  LOGOUT  user=minho
