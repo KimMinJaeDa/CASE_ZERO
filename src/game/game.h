@@ -27,11 +27,11 @@
  *                 evidence_cleanup() once (docs/interfaces.md 12.1, 12.2).
  * guardian_started: guardian_start() succeeded; game_shutdown() calls
  *                   guardian_stop() once, after the monitor thread is joined.
- *                   Stays set (guardian_stop() is skipped) while the join fails.
- * monitor_started: game_monitor_start() succeeded; game_shutdown() stops and
- *                  joins the thread before guardian_stop() (12.2 steps 2-3).
- *                  Cleared only when the join succeeds, so a repeated
- *                  game_shutdown() retries it.
+ *                   Stays set (guardian_stop() is skipped) while the join
+ *                   fails, so a repeated game_shutdown() retries both.
+ *
+ * The monitor thread needs no flag here: game_monitor_stop() knows whether
+ * a thread is left to join (12.2 steps 2-3).
  */
 typedef struct {
     SCREEN *screen;
@@ -39,7 +39,6 @@ typedef struct {
     bool signals_ready;
     bool guardian_started;
     bool evidence_ready;
-    bool monitor_started;
 } GameContext;
 
 /* Initialize the game process; return 0 on success, -1 after releasing partial resources. */
@@ -84,7 +83,8 @@ enum ShellExit game_run_shell(const char *case_directory);
  * Resets the shared state to READY with an empty slot and queue.
  * Call only on the main thread, after guardian_start() and before ncurses.
  * Returns 0 on success, -1 if it is already running or creation failed
- * (nothing is left running on failure).
+ * (nothing is left running, unless the signal mask could not be restored and
+ * the join then failed too; game_monitor_stop() retries that join).
  */
 int game_monitor_start(void);
 

@@ -125,7 +125,6 @@ int game_init(GameContext *ctx)
         game_shutdown(ctx);
         return -1;
     }
-    ctx->monitor_started = true;
 
     /* 8. Terminal UI (ncurses). */
     if (ui_init(ctx) < 0) {
@@ -147,23 +146,22 @@ void game_shutdown(GameContext *ctx)
     /*
      * 2. Game Monitor Thread: stop request (A-25), then pthread_join() (A-26).
      *    It must be gone before guardian_stop() closes the socket it polls.
-     *    If pthread_join() fails the thread may still be running: keep the
-     *    flag so a later game_shutdown() retries the join, and skip step 3.
+     *    Always called: it returns 0 when no thread is left, and -1 when the
+     *    join failed, including inside a failed game_monitor_start(). The
+     *    thread may then still be running: skip step 3. A later
+     *    game_shutdown() retries the join.
      */
-    if (ctx->monitor_started) {
-        if (game_monitor_stop() < 0) {
-            fprintf(stderr, "Guardian 감시 스레드를 종료할 수 없습니다.\n");
-        } else {
-            ctx->monitor_started = false;
-        }
+    bool monitor_joined = game_monitor_stop() == 0;
+    if (!monitor_joined) {
+        fprintf(stderr, "Guardian 감시 스레드를 종료할 수 없습니다.\n");
     }
 
     /*
      * 3. Guardian Process: SHUTDOWN, reap, SIGKILL after the timeout (C). Also when UNAVAILABLE.
-     *    Only after the join succeeded. Otherwise guardian_started stays set for
-     *    a retry; if the process exits first, the child sees EOF and exits (3.8 rule 3).
+     *    Only when no monitor thread is left. Otherwise guardian_started stays set
+     *    for a retry; if the process exits first, the child sees EOF and exits (3.8 rule 3).
      */
-    if (ctx->guardian_started && !ctx->monitor_started) {
+    if (ctx->guardian_started && monitor_joined) {
         guardian_stop();
         ctx->guardian_started = false;
     }
@@ -205,8 +203,9 @@ static void write_hook_message(char *message, size_t message_size, const char *t
 }
 
 /*
- * Guardian is not connected yet (A-18 to A-26). Until then both requests fail
- * without committing anything, the same way as the UNAVAILABLE state (10.4).
+ * The Guardian Process and the Game Monitor Thread run, but the hooks do not
+ * send requests yet (A-19). Until then both requests fail without committing
+ * anything, the same way as the UNAVAILABLE state (10.4).
  * [Not connected] A-19 replaces these with the Game Monitor Thread request path (10.3, 10.6).
  */
 static const char HOOK_GUARDIAN_NOT_CONNECTED[] = "Guardian이 아직 연결되지 않았습니다.";

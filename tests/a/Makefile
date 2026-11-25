@@ -25,7 +25,7 @@ MONITOR_HEADERS := $(HEADERS) monitor_test_util.h
 
 .PHONY: all clean test-monitor
 
-all: case01-note-closed monitor-stub-test monitor-fake-test
+all: case01-note-closed monitor-stub-test monitor-fake-test shutdown-join-test
 
 case01-note-closed: $(SOURCES) $(HEADERS)
 	$(CC) $(CFLAGS) $(THREAD_FLAGS) $(INCLUDES) $(NCURSES_CFLAGS) -o $@ $(SOURCES) $(NCURSES_LIBS)
@@ -38,9 +38,17 @@ monitor-fake-test: monitor_fake_test.c guardian_fake.c guardian_fake.h $(MONITOR
 	$(CC) $(CFLAGS) $(THREAD_FLAGS) $(INCLUDES) $(NCURSES_CFLAGS) -o $@ \
 	    monitor_fake_test.c guardian_fake.c $(MONITOR_COMMON) $(NCURSES_LIBS)
 
-test-monitor: monitor-stub-test monitor-fake-test
+# A5: pthread_join()/pthread_sigmask() failures are injected, and guardian_stop() is counted.
+SHUTDOWN_WRAP := -Wl,--wrap=pthread_join -Wl,--wrap=pthread_sigmask -Wl,--wrap=guardian_stop
+
+shutdown-join-test: shutdown_join_test.c guardian_fake.c guardian_fake.h $(MONITOR_COMMON) $(MONITOR_HEADERS)
+	$(CC) $(CFLAGS) $(THREAD_FLAGS) $(INCLUDES) $(NCURSES_CFLAGS) $(SHUTDOWN_WRAP) -o $@ \
+	    shutdown_join_test.c guardian_fake.c $(MONITOR_COMMON) $(NCURSES_LIBS)
+
+test-monitor: monitor-stub-test monitor-fake-test shutdown-join-test
 	./monitor-stub-test
 	./monitor-fake-test
+	./shutdown-join-test
 
 clean:
-	rm -f case01-note-closed monitor-stub-test monitor-fake-test
+	rm -f case01-note-closed monitor-stub-test monitor-fake-test shutdown-join-test
