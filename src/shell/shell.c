@@ -249,10 +249,14 @@ static bool normalize_path(const char *cwd, const char *input, char *out, size_t
     return true;
 }
 
-/* Resolve each component from the pinned case root without following symlinks. */
+/*
+ * Resolve each component from the pinned case root without following symlinks.
+ * The start is a new open of root_fd's directory, not dup(): a dup shares the directory
+ * read offset, so listing the root once would leave the next root listing empty.
+ */
 static int open_directory_beneath(int root_fd, const char *relative_path)
 {
-    int current = dup(root_fd);
+    int current = openat(root_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (current < 0) return -1;
     if (!relative_path[0]) return current;
 
