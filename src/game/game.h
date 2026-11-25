@@ -12,6 +12,8 @@
 
 /* Case data root passed to filesystem_prepare_case() and shell_run() (interfaces.md 5.1, 6.1). */
 #define GAME_CASE_DIRECTORY "data/case01"
+/* Directory Guardian watches, passed to guardian_start() (interfaces.md 3.1, 12.1 step 3). */
+#define GAME_EVIDENCE_DIRECTORY GAME_CASE_DIRECTORY "/Evidence"
 
 /*
  * Process-level resources owned by the Game module.
@@ -23,8 +25,13 @@
  *
  * evidence_ready: evidence_init() succeeded; game_shutdown() calls
  *                 evidence_cleanup() once (docs/interfaces.md 12.1, 12.2).
- * guardian_started: reserved for the Guardian integration. It stays false
- *                   until guardian_start() is connected.
+ * guardian_started: guardian_start() succeeded; game_shutdown() calls
+ *                   guardian_stop() once, after the monitor thread is joined.
+ *                   Stays set (guardian_stop() is skipped) while the join
+ *                   fails, so a repeated game_shutdown() retries both.
+ *
+ * The monitor thread needs no flag here: game_monitor_stop() knows whether
+ * a thread is left to join (12.2 steps 2-3).
  */
 typedef struct {
     SCREEN *screen;
@@ -58,7 +65,8 @@ enum ShellExit game_run_shell(const char *case_directory);
  * shared state: the request slot, the reply slot, the event queue, the dropped
  * counter, the availability state, the log buffer, and the stop flag.
  *
- * Not yet connected to game_init()/game_shutdown() (guide.md A4; A5 connects it).
+ * game_init() starts it after guardian_start() (12.1 step 7), and
+ * game_shutdown() joins it before guardian_stop() (12.2 steps 2-3).
  */
 
 /* Reply wait limit for one request (10.3, decided). */
@@ -75,7 +83,8 @@ enum ShellExit game_run_shell(const char *case_directory);
  * Resets the shared state to READY with an empty slot and queue.
  * Call only on the main thread, after guardian_start() and before ncurses.
  * Returns 0 on success, -1 if it is already running or creation failed
- * (nothing is left running on failure).
+ * (nothing is left running, unless the signal mask could not be restored and
+ * the join then failed too; game_monitor_stop() retries that join).
  */
 int game_monitor_start(void);
 
