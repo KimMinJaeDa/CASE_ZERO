@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include <wchar.h>
 #include "evidence.h"
 #include "game.h"
@@ -158,7 +159,7 @@ static const Interactable objects[OBJECT_COUNT] = {
     [OBJ_BED]             = { 32,  2, 13, 5, L"침대", L"평범한 침대다. 특별한 것은 없는 것 같다.", L"", art_bed },
     [OBJ_PHOTO_FRAME]     = { 46,  2,  6, 1, L"사진 액자", L"김재윤과 최형우가 함께 찍힌 사진이다.", L"", art_photo_frame },
     [OBJ_CLOCK]           = { 46,  3,  6, 1, L"아날로그 시계", L"침대 옆 탁자 위의 아날로그 시계다.", L"", art_clock },
-    [OBJ_WARDROBE]        = { 54,  2,  9, 5, L"옷장", L"요즘 누군가 나를 지켜보고 있는 것 같다...", L"guardian이 지켜줄 거야.", art_wardrobe },
+    [OBJ_WARDROBE]        = { 54,  2,  9, 5, L"옷장", L"요즘 누군가 내 주변을 맴도는 것 같다. 모아 둔 자료가 새어 나가면 안 된다.", L"무슨 일이 생겨도 Guardian이 기록을 지켜줄 것이다. — 재윤", art_wardrobe },
     [OBJ_LAUNDRY_BASKET]  = { 32, 12, 13, 1, L"빨래 바구니", L"평범한 빨래 바구니다. 특별한 것은 없는 것 같다.", L"", art_laundry_basket },
     [OBJ_WINDOW]          = { 46,  1,  8, 1, L"창문", L"평범한 창문이다. 특별한 것은 없는 것 같다.", L"", art_window },
     /* 작업실 */
@@ -195,6 +196,50 @@ static void open_inspect_message(const wchar_t *line1, const wchar_t *line2)
 }
 
 /*
+ * A-05: in-game clock (story.md 7.6, guide.md 7장). Each E interaction with an
+ * object takes CLOCK_STEP_MINUTES; movement, Shell commands and the notebook
+ * take none. It is display only: nothing is triggered by it and nothing expires
+ * (story.md 4.3).
+ */
+#define CLOCK_START_SECONDS 1794664800L  /* 2026-11-14 14:00:00 KST wall time, read as UTC */
+#define CLOCK_STEP_MINUTES 5
+
+static long clock_interactions = 0;
+
+/*
+ * Second line of the bedroom clock message, "11/14 14:00". The clock is the
+ * exception to story.md 9.3 (same message on re-investigation): 7.6 requires
+ * it to show the current investigation time. The start is KST wall time
+ * already, so gmtime() gives the same text under any host TZ.
+ */
+static const wchar_t *clock_text(void)
+{
+    static wchar_t text[16];
+    time_t now = (time_t)(CLOCK_START_SECONDS + clock_interactions * CLOCK_STEP_MINUTES * 60L);
+    const struct tm *tm_value = gmtime(&now);
+    if (tm_value == NULL || wcsftime(text, COUNT_OF(text), L"%m/%d %H:%M", tm_value) == 0)
+        return L"";
+    return text;
+}
+
+/*
+ * A-12: notice shown once in HOME when Guardian becomes UNAVAILABLE
+ * (interfaces.md 10.4, 11.2). Hook messages are printed by the Shell (6.6).
+ */
+static bool guardian_notice_shown = false;
+
+static bool guardian_notice_due(void)
+{
+    return !guardian_notice_shown && game_guardian_unavailable();
+}
+
+static void open_guardian_notice(void)
+{
+    guardian_notice_shown = true;
+    open_inspect_message(L"Guardian과 연결이 끊겼습니다.", L"게임을 다시 시작해 주세요.");
+}
+
+/*
  * A-10: per-object investigation record, indexed like objects[].
  * It lasts for the whole game session. Re-investigation shows the same
  * message (story.md 9.3) and never increases investigated_count.
@@ -227,8 +272,9 @@ static bool required_investigation_done(void)
  * A-11: investigation-complete story event. It fires once per game session,
  * on the first investigation that completes required_objects[], and stays
  * pending until the current investigation message is closed.
- * [Not connected] With A-20, pending HOME messages show in this order:
- * Guardian ERROR, then this event, then FILE_CHANGED.
+ * Pending HOME messages show in this order: the Guardian notice (A-12), then
+ * this event. [Not connected] A-20 adds Guardian ERROR events before this
+ * event and FILE_CHANGED after it.
  */
 static bool investigation_event_fired = false;
 static bool investigation_event_pending = false;
@@ -754,7 +800,9 @@ static enum GameState home_handle_key(int key, bool *quit)
     if (inspect.open) {
         /* Movement and interaction stay blocked until SPACE or ENTER (story.md 9.2). */
         if (is_close_key(key)) {
-            if (investigation_event_pending) {
+            if (guardian_notice_due()) {
+                open_guardian_notice();
+            } else if (investigation_event_pending) {
                 investigation_event_pending = false;
                 open_inspect_message(L"현장에 남겨진 주요 흔적을 확인했다. 이제 작업실의 컴퓨터를 조사해야겠다.", L"");
             } else {
@@ -784,8 +832,12 @@ static enum GameState home_handle_key(int key, bool *quit)
             investigation_event_fired = true;
             investigation_event_pending = true;
         }
+        const wchar_t *time_text = object == OBJ_CLOCK ? clock_text() : L"";
+        if (object >= 0) ++clock_interactions;  /* the clock shows the time this interaction began */
         if (object < 0) {
             open_inspect_message(L"조사할 수 있는 물건이 없습니다.", L"");
+        } else if (object == OBJ_CLOCK) {
+            open_inspect_message(objects[object].message_line1, time_text);
         } else if (object == OBJ_COMPUTER) {
             if (required_investigation_done()) return STATE_SHELL;
             /* Never name the missing objects (story.md 9.8). */
@@ -830,6 +882,12 @@ int main(void)
         if (state == STATE_SHELL) {
             state = run_shell_state(&quit);
             continue;
+        }
+        /* interfaces.md 10.8: revoke access on each iteration in a non-Shell state. */
+        game_guardian_apply_revocation();
+        if (state == STATE_HOME && !inspect.open && guardian_notice_due()) {
+            open_guardian_notice();
+            draw_house(status_message);
         }
         int key = getch();
         if (key == ERR) continue;

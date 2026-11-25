@@ -120,6 +120,9 @@ int game_guardian_log(char lines[GUARDIAN_LOG_QUERY_MAX][GUARDIAN_MESSAGE_MAX],
 /* Return true once Guardian is UNAVAILABLE (10.4); terminal for the session. */
 bool game_guardian_unavailable(void);
 
+/* Main thread only: turn Evidence access off if Guardian is UNAVAILABLE (10.8). */
+void game_guardian_apply_revocation(void);
+
 /*
  * Pop the oldest queued FILE_CHANGED or ERROR event (10.5).
  * Returns 1 and writes *event, or 0 when the queue is empty (or event is NULL).

@@ -245,9 +245,9 @@ enum ShellExit game_run_shell(const char *case_directory)
     timeout(-1);
     enum ShellExit result = (enum ShellExit)shell_run(case_directory, &game_shell_hooks);
     timeout(GAME_INPUT_TIMEOUT_MS);
+    game_guardian_apply_revocation(); /* 10.8: right after shell_run() returns */
     /*
-     * [Not connected] After shell_run() returns, apply any access revocation
-     * (interfaces.md 10.8) and show queued Guardian events in HOME (10.5).
+     * [Not connected] A-20 shows queued Guardian events in HOME (10.5).
      * The main thread never calls guardian_poll_event(); the Game Monitor
      * Thread is the only receiver (7.7, 10.7).
      */
@@ -702,6 +702,12 @@ bool game_guardian_unavailable(void)
     bool unavailable = monitor.unavailable;
     monitor_unlock();
     return unavailable;
+}
+
+void game_guardian_apply_revocation(void)
+{
+    /* 0 is always a valid argument, so it cannot fail. */
+    if (game_guardian_unavailable()) (void)shell_set_evidence_access(0);
 }
 
 int game_guardian_pop_event(GuardianEvent *event)

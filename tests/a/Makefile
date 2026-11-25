@@ -25,10 +25,19 @@ MONITOR_HEADERS := $(HEADERS) monitor_test_util.h
 
 .PHONY: all clean test-monitor
 
-all: case01-note-closed monitor-stub-test monitor-fake-test shutdown-join-test
+all: case01-note-closed case01-guardian-lost monitor-stub-test monitor-fake-test shutdown-join-test
 
 case01-note-closed: $(SOURCES) $(HEADERS)
 	$(CC) $(CFLAGS) $(THREAD_FLAGS) $(INCLUDES) $(NCURSES_CFLAGS) -o $@ $(SOURCES) $(NCURSES_LIBS)
+
+# A6: the game with the real Shell and a Guardian double that can be lost (clock_notice_test.sh).
+LOST_SOURCES := $(ROOT)/src/game/main.c $(ROOT)/src/game/game.c $(ROOT)/src/shell/shell.c \
+                $(ROOT)/src/evidence/evidence.c $(ROOT)/src/filesystem/filesystem.c \
+                $(ROOT)/src/timeline/timeline.c guardian_lost.c
+
+case01-guardian-lost: $(LOST_SOURCES) $(HEADERS) $(ROOT)/src/timeline/timeline.h
+	$(CC) $(CFLAGS) $(THREAD_FLAGS) $(INCLUDES) -I$(ROOT)/src/timeline $(NCURSES_CFLAGS) \
+	    -Wl,--wrap=evidence_init -o $@ $(LOST_SOURCES) $(NCURSES_LIBS)
 
 monitor-stub-test: monitor_stub_test.c $(MONITOR_COMMON) $(ROOT)/src/guardian/guardian.c $(ROOT)/src/guardian/monitor.c $(MONITOR_HEADERS)
 	$(CC) $(CFLAGS) $(THREAD_FLAGS) $(INCLUDES) $(NCURSES_CFLAGS) -o $@ \
@@ -51,4 +60,4 @@ test-monitor: monitor-stub-test monitor-fake-test shutdown-join-test
 	./shutdown-join-test
 
 clean:
-	rm -f case01-note-closed monitor-stub-test monitor-fake-test shutdown-join-test
+	rm -f case01-note-closed case01-guardian-lost monitor-stub-test monitor-fake-test shutdown-join-test
