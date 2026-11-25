@@ -90,11 +90,21 @@ static const EvidenceRelation EVIDENCE_RELATIONS[] = {
       "21:52 보고서 수정은 21:28 비밀번호로 들어온 누군가가 집 안에 있던 시간(21:28~22:05)에 일어났다." },
 };
 
+/*
+ * Case-insensitive so a case-insensitive filesystem (e.g. a WSL2 checkout under /mnt/c)
+ * cannot reach Evidence/ through "evidence/".
+ */
 static bool path_is_evidence(const char *normalized)
 {
     size_t length = strlen(EVIDENCE_DIR);
-    return strncmp(normalized, EVIDENCE_DIR, length) == 0 &&
+    return strncasecmp(normalized, EVIDENCE_DIR, length) == 0 &&
            (normalized[length] == '\0' || normalized[length] == '/');
+}
+
+/* The only options any command accepts: ls -a / -la / -al. */
+static bool is_ls_option(const char *arg)
+{
+    return strcmp(arg, "-a") == 0 || strcmp(arg, "-la") == 0 || strcmp(arg, "-al") == 0;
 }
 
 static void history_push(History *history, const char *text, size_t length)
@@ -875,6 +885,11 @@ static ShellAction register_evidence(int root_fd, const char *cwd, const char *r
 static ShellAction view_final_note(int root_fd, char *cwd, History *history,
                                    const ShellHooks *hooks)
 {
+    /* Second gate: the note needs Evidence access no matter how it was reached (6.5). */
+    if (!evidence_access_enabled) {
+        history_printf(history, "cat: %s: Guardian이 접근을 차단했습니다", FINAL_NOTE_PATH);
+        return ACTION_CONTINUE;
+    }
     char parent[PATH_CAP];
     const char *filename;
     int parent_fd = open_parent_for_path(root_fd, "", FINAL_NOTE_PATH, parent, &filename);
@@ -982,13 +997,21 @@ static ShellAction execute_command(int root_fd, char *cwd, const char *input, Hi
     if (!args.count) return ACTION_CONTINUE;
     const char *command = args.values[0];
 
-    /* Evidence access enforcement for every command that touches a path (6.2 rule 4). */
+    /*
+     * Evidence access enforcement for every command that touches a path (6.2 rule 4).
+     * Every argument is checked as a path, including ones starting with '-'
+     * ("-/../Evidence" normalizes to "Evidence"). Only a real ls option is skipped.
+     * An argument that cannot be normalized is denied rather than passed through.
+     */
     if (!evidence_access_enabled) {
         for (size_t i = 1; i < args.count; ++i) {
-            if (args.values[i][0] == '-') continue;
+            if (strcmp(command, "ls") == 0 && i == 1 && is_ls_option(args.values[i])) continue;
             char normalized[PATH_CAP];
-            if (normalize_path(cwd, args.values[i], normalized, sizeof(normalized)) &&
-                path_is_evidence(normalized)) {
+            if (!normalize_path(cwd, args.values[i], normalized, sizeof(normalized))) {
+                print_error(history, command, args.values[i]);
+                return ACTION_CONTINUE;
+            }
+            if (path_is_evidence(normalized)) {
                 if (strcmp(command, REGISTER_COMMAND) == 0)
                     history_add(history, WRONG_EVIDENCE_MESSAGE);
                 else
@@ -1013,16 +1036,14 @@ static ShellAction execute_command(int root_fd, char *cwd, const char *input, Hi
         const char *path = "";
         if (args.count == 2) {
             if (args.values[1][0] == '-') {
-                if (strcmp(args.values[1], "-a") && strcmp(args.values[1], "-la") &&
-                    strcmp(args.values[1], "-al")) {
+                if (!is_ls_option(args.values[1])) {
                     history_printf(history, "ls: unknown option: %s", args.values[1]);
                     return ACTION_CONTINUE;
                 }
                 hidden = true;
             } else path = args.values[1];
         } else if (args.count == 3) {
-            if (strcmp(args.values[1], "-a") && strcmp(args.values[1], "-la") &&
-                strcmp(args.values[1], "-al")) {
+            if (!is_ls_option(args.values[1])) {
                 history_printf(history, "ls: unknown option: %s", args.values[1]);
                 return ACTION_CONTINUE;
             }
