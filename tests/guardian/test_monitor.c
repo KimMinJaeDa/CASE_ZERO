@@ -77,18 +77,18 @@ static void expect_event(GuardianMonitor *monitor, int type,
 {
     double deadline = now_ms() + 3000;
     while (now_ms() < deadline) {
-        MonitorEvent event;
-        int result = monitor_next_event(monitor, &event);
+        GuardianMonitorEvent event;
+        int result = guardian_monitor_next_event(monitor, &event);
         assert(result >= 0);
         if (result == 1) {
             if (event.type == type && strcmp(event.path, name) == 0 &&
                 event.error_code == error_code) {
                 return;
             }
-            assert(event.type != MONITOR_ERROR);
+            assert(event.type != GUARDIAN_MONITOR_ERROR);
             continue;
         }
-        struct pollfd pfd = { .fd = monitor_event_fd(monitor),
+        struct pollfd pfd = { .fd = guardian_monitor_event_fd(monitor),
                               .events = POLLIN };
         int ready = poll(&pfd, 1, 50);
         assert(ready >= 0 || errno == EINTR);
@@ -101,8 +101,8 @@ static void expect_finished(GuardianMonitor *monitor)
 {
     double deadline = now_ms() + 3000;
     while (now_ms() < deadline) {
-        MonitorEvent event;
-        int result = monitor_next_event(monitor, &event);
+        GuardianMonitorEvent event;
+        int result = guardian_monitor_next_event(monitor, &event);
         if (result == -1) {
             assert(errno == EPIPE);
             return;
@@ -121,49 +121,49 @@ int main(void)
     int baseline_tasks = entries("/proc/self/task");
     char path[PATH_MAX], other[PATH_MAX];
 
-    GuardianMonitor *monitor = monitor_start(root);
+    GuardianMonitor *monitor = guardian_monitor_start(root);
     assert(monitor != NULL);
-    MonitorEvent output, original;
+    GuardianMonitorEvent output, original;
     memset(&output, 0x5a, sizeof output);
     memcpy(&original, &output, sizeof output);
-    assert(monitor_next_event(monitor, &output) == 0);
+    assert(guardian_monitor_next_event(monitor, &output) == 0);
     assert(memcmp(&output, &original, sizeof output) == 0);
 
     file_path(path, root, "sample.txt");
     create_file(path);
-    expect_event(monitor, MONITOR_CREATED, "sample.txt", 0);
+    expect_event(monitor, GUARDIAN_MONITOR_CREATED, "sample.txt", 0);
     int fd = open(path, O_WRONLY | O_APPEND);
     assert(fd >= 0);
     assert(write(fd, "data", 4) == 4);
     assert(close(fd) == 0);
-    expect_event(monitor, MONITOR_MODIFIED, "sample.txt", 0);
+    expect_event(monitor, GUARDIAN_MONITOR_MODIFIED, "sample.txt", 0);
 
     fd = open(path, O_RDONLY);
     assert(fd >= 0);
     char content[4];
     assert(read(fd, content, sizeof content) == sizeof content);
     assert(close(fd) == 0);
-    struct pollfd idle = { .fd = monitor_event_fd(monitor), .events = POLLIN };
+    struct pollfd idle = { .fd = guardian_monitor_event_fd(monitor), .events = POLLIN };
     assert(poll(&idle, 1, 80) == 0);
 
     file_path(other, root, "renamed.txt");
     assert(rename(path, other) == 0);
-    expect_event(monitor, MONITOR_DELETED, "sample.txt", 0);
-    expect_event(monitor, MONITOR_CREATED, "renamed.txt", 0);
+    expect_event(monitor, GUARDIAN_MONITOR_DELETED, "sample.txt", 0);
+    expect_event(monitor, GUARDIAN_MONITOR_CREATED, "renamed.txt", 0);
     assert(unlink(other) == 0);
-    expect_event(monitor, MONITOR_DELETED, "renamed.txt", 0);
+    expect_event(monitor, GUARDIAN_MONITOR_DELETED, "renamed.txt", 0);
     pause_ms(20);
     double start = now_ms();
-    assert(monitor_stop(&monitor) == 0);
+    assert(guardian_monitor_stop(&monitor) == 0);
     double idle_stop_ms = now_ms() - start;
     assert(idle_stop_ms < 2000 && monitor == NULL);
-    assert(monitor_stop(&monitor) == 0);
+    assert(guardian_monitor_stop(&monitor) == 0);
     check_counts(baseline_fds, baseline_tasks);
     printf("PASS: create/modify/delete/rename; reads ignored; idle stop %.2fms\n", idle_stop_ms);
 
-    monitor = monitor_start(root);
+    monitor = guardian_monitor_start(root);
     assert(monitor != NULL);
-    int pipe_fd = monitor_event_fd(monitor);
+    int pipe_fd = guardian_monitor_event_fd(monitor);
     int capacity = fcntl(pipe_fd, F_SETPIPE_SZ, 4096);
     assert(capacity > 0);
     for (int i = 0; i < 120; ++i) {
@@ -176,15 +176,15 @@ int main(void)
     double deadline = now_ms() + 3000;
     do {
         assert(ioctl(pipe_fd, FIONREAD, &queued) == 0);
-        if (queued > capacity - (int)sizeof(MonitorEvent)) {
+        if (queued > capacity - (int)sizeof(GuardianMonitorEvent)) {
             break;
         }
         pause_ms(1);
     } while (now_ms() < deadline);
-    assert(queued > capacity - (int)sizeof(MonitorEvent));
+    assert(queued > capacity - (int)sizeof(GuardianMonitorEvent));
     pause_ms(20);
     start = now_ms();
-    assert(monitor_stop(&monitor) == 0);
+    assert(guardian_monitor_stop(&monitor) == 0);
     double full_stop_ms = now_ms() - start;
     assert(full_stop_ms < 2000 && monitor == NULL);
     for (int i = 0; i < 120; ++i) {
@@ -197,25 +197,25 @@ int main(void)
     printf("PASS: saturated pipe %d/%d bytes; stop %.2fms\n", queued, capacity, full_stop_ms);
 
     for (int i = 0; i < 50; ++i) {
-        monitor = monitor_start(root);
+        monitor = guardian_monitor_start(root);
         assert(monitor != NULL);
-        assert(monitor_stop(&monitor) == 0);
-        assert(monitor_stop(&monitor) == 0);
+        assert(guardian_monitor_stop(&monitor) == 0);
+        assert(guardian_monitor_stop(&monitor) == 0);
         check_counts(baseline_fds, baseline_tasks);
     }
-    assert(monitor_start(NULL) == NULL && errno == EINVAL);
-    assert(monitor_start("") == NULL && errno == EINVAL);
+    assert(guardian_monitor_start(NULL) == NULL && errno == EINVAL);
+    assert(guardian_monitor_start("") == NULL && errno == EINVAL);
     file_path(path, root, "missing");
     for (int i = 0; i < 50; ++i) {
-        assert(monitor_start(path) == NULL && errno == ENOENT);
+        assert(guardian_monitor_start(path) == NULL && errno == ENOENT);
     }
     file_path(path, root, "regular");
     create_file(path);
-    assert(monitor_start(path) == NULL && errno == ENOTDIR);
+    assert(guardian_monitor_start(path) == NULL && errno == ENOTDIR);
     assert(unlink(path) == 0);
-    assert(monitor_event_fd(NULL) == -1 && errno == EINVAL);
-    assert(monitor_next_event(NULL, &output) == -1 && errno == EINVAL);
-    assert(monitor_stop(NULL) == -1 && errno == EINVAL);
+    assert(guardian_monitor_event_fd(NULL) == -1 && errno == EINVAL);
+    assert(guardian_monitor_next_event(NULL, &output) == -1 && errno == EINVAL);
+    assert(guardian_monitor_stop(NULL) == -1 && errno == EINVAL);
     check_counts(baseline_fds, baseline_tasks);
     puts("PASS: lifecycle x50, invalid arguments, failed starts x50; FD/thread counts unchanged");
 
@@ -225,7 +225,7 @@ int main(void)
     limited = previous_limit;
     limited.rlim_cur = 4;
     assert(setrlimit(RLIMIT_NOFILE, &limited) == 0);
-    monitor = monitor_start(root);
+    monitor = guardian_monitor_start(root);
     int saved_error = errno;
     assert(setrlimit(RLIMIT_NOFILE, &previous_limit) == 0);
     assert(monitor == NULL && saved_error == EMFILE);
@@ -234,25 +234,25 @@ int main(void)
 
     file_path(path, root, "watched");
     assert(mkdir(path, 0700) == 0);
-    monitor = monitor_start(path);
+    monitor = guardian_monitor_start(path);
     assert(monitor != NULL);
     assert(rmdir(path) == 0);
-    expect_event(monitor, MONITOR_ERROR, "", ESTALE);
+    expect_event(monitor, GUARDIAN_MONITOR_ERROR, "", ESTALE);
     expect_finished(monitor);
-    assert(monitor_stop(&monitor) == 0);
+    assert(guardian_monitor_stop(&monitor) == 0);
     check_counts(baseline_fds, baseline_tasks);
     puts("PASS: watched directory deletion -> error -> finished -> cleanup");
 
-    monitor = monitor_start(root);
+    monitor = guardian_monitor_start(root);
     assert(monitor != NULL);
     char long_name[201];
     memset(long_name, 'x', sizeof long_name - 1);
     long_name[sizeof long_name - 1] = '\0';
     file_path(path, root, long_name);
     create_file(path);
-    expect_event(monitor, MONITOR_ERROR, "", ENAMETOOLONG);
+    expect_event(monitor, GUARDIAN_MONITOR_ERROR, "", ENAMETOOLONG);
     expect_finished(monitor);
-    assert(monitor_stop(&monitor) == 0);
+    assert(guardian_monitor_stop(&monitor) == 0);
     assert(unlink(path) == 0);
     check_counts(baseline_fds, baseline_tasks);
     assert(rmdir(root) == 0);

@@ -305,7 +305,7 @@ static _Noreturn void run_child(int fd, int parent_fd)
 
     log_fd = open_runtime_log();
     if (log_fd >= 0) {
-        monitor = monitor_start(command.data);
+        monitor = guardian_monitor_start(command.data);
     }
 
     GuardianMessage reply = { .type = MSG_START_RESULT, .value = monitor != NULL };
@@ -323,7 +323,7 @@ static _Noreturn void run_child(int fd, int parent_fd)
     status = serve_requests(fd) == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 
 cleanup:
-    if (monitor_stop(&monitor) == -1) {
+    if (guardian_monitor_stop(&monitor) == -1) {
         status = EXIT_FAILURE;
     }
     if (log_fd >= 0 && close(log_fd) == -1) {
