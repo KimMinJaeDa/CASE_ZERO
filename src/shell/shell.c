@@ -27,6 +27,9 @@
 #define HISTORY_CAP 128
 #define LINE_CAP 256
 #define DIR_ENTRY_LIMIT 4096
+/* Smallest terminal the Shell screens draw on; below it they show a resize notice. */
+#define SHELL_MIN_LINES 20
+#define SHELL_MIN_COLS 80
 
 typedef struct {
     char rows[HISTORY_CAP][LINE_CAP];
@@ -715,10 +718,38 @@ static size_t wrapped_row_count(const char *text, int width)
     return count;
 }
 
+static bool screen_too_small(void)
+{
+    return LINES < SHELL_MIN_LINES || COLS < SHELL_MIN_COLS;
+}
+
+/*
+ * Draw text at (row, col) but never past column max_col, counting display
+ * columns (a Korean character takes two). Keeps a long line from wrapping
+ * onto the next row.
+ */
+static void draw_clipped(int row, int col, const char *text, int max_col)
+{
+    mbstate_t state = {0};
+    size_t bytes = 0, length = strlen(text);
+    int width = 0;
+    while (bytes < length) {
+        wchar_t wc;
+        size_t consumed = mbrtowc(&wc, text + bytes, length - bytes, &state);
+        if (consumed == (size_t)-1 || consumed == (size_t)-2 || consumed == 0) break;
+        int w = wcwidth(wc);
+        if (w < 0) w = 1;
+        if (col + width + w > max_col) break;
+        width += w;
+        bytes += consumed;
+    }
+    mvaddnstr(row, col, text, (int)bytes);
+}
+
 static void render_shell(const char *cwd, const History *history)
 {
     erase();
-    if (LINES < 20 || COLS < 80) {
+    if (screen_too_small()) {
         mvaddstr(0, 0, "Terminal too small. Resize to at least 80x20; Esc returns home.");
         refresh();
         return;
@@ -917,6 +948,15 @@ static ShellAction view_final_note(int root_fd, char *cwd, History *history,
 
     for (;;) {
         erase();
+        if (screen_too_small()) {
+            /* Same limit as the Shell screen; q still closes the note. */
+            mvaddstr(0, 0, "Terminal too small. Resize to at least 80x20; q closes the note.");
+            refresh();
+            int key = getch();
+            if (quit_now(hooks)) return ACTION_QUIT;
+            if (key == 'q' || key == 'Q') break;
+            continue;
+        }
         mvaddstr(1, 4, "account_handover_note.txt");
         mvhline(2, 4, '-', COLS - 8);
         int row = 4;
@@ -927,7 +967,7 @@ static ShellAction view_final_note(int root_fd, char *cwd, History *history,
         while (line && *line != '\0' && row < LINES - 3) {
             char *next = strchr(line, '\n');
             if (next) *next++ = '\0';
-            mvaddstr(row++, 6, line);
+            draw_clipped(row++, 6, line, COLS - 4);
             line = next;
         }
         mvhline(LINES - 3, 4, '-', COLS - 8);
@@ -942,9 +982,16 @@ static ShellAction view_final_note(int root_fd, char *cwd, History *history,
     snprintf(cwd, PATH_CAP, "%s", EVIDENCE_DIR);
     history_add(history, "메모를 닫았습니다.");
     history_add(history, "아무 키나 누르면 범인 지목으로 넘어갑니다.");
-    render_shell(cwd, history);
-    getch();
-    if (quit_now(hooks)) return ACTION_QUIT;
+    /*
+     * A resize is not a key press: redraw and keep waiting. ERR still ends the wait,
+     * as before, so a closed input cannot turn this into an endless loop.
+     */
+    for (;;) {
+        render_shell(cwd, history);
+        int key = getch();
+        if (quit_now(hooks)) return ACTION_QUIT;
+        if (key != KEY_RESIZE) break;
+    }
     return ACTION_NOTE_CLOSED;
 }
 
@@ -1114,7 +1161,7 @@ int shell_run(const char *case_directory, const ShellHooks *hooks)
             history_add(&history, "Evidence 접근 권한이 없어 홈 폴더로 이동했습니다.");
         }
         render_shell(cwd, &history);
-        if (LINES < 20 || COLS < 80) {
+        if (screen_too_small()) {
             int key = getch();
             if (quit_now(hooks)) {
                 exit_code = SHELL_EXIT_QUIT;
