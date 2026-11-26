@@ -1,4 +1,7 @@
+/* wcwidth() needs X/Open; pkg-config --cflags ncursesw may already pass -D_XOPEN_SOURCE=600. */
+#ifndef _XOPEN_SOURCE
 #define _XOPEN_SOURCE 700
+#endif
 #define _XOPEN_SOURCE_EXTENDED 1
 #include <locale.h>
 #include <ncurses.h>
