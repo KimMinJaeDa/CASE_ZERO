@@ -1,3 +1,4 @@
+#define _XOPEN_SOURCE 700
 #define _XOPEN_SOURCE_EXTENDED 1
 #include <locale.h>
 #include <ncurses.h>
@@ -272,12 +273,132 @@ static bool required_investigation_done(void)
  * A-11: investigation-complete story event. It fires once per game session,
  * on the first investigation that completes required_objects[], and stays
  * pending until the current investigation message is closed.
- * Pending HOME messages show in this order: the Guardian notice (A-12), then
- * this event. [Not connected] A-20 adds Guardian ERROR events before this
- * event and FILE_CHANGED after it.
+ * It is one of the pending HOME messages (see open_next_home_message()).
  */
 static bool investigation_event_fired = false;
 static bool investigation_event_pending = false;
+
+/*
+ * A-20: Guardian events in HOME (interfaces.md 10.5, 11.2). The Game Monitor
+ * Thread queues FILE_CHANGED and ERROR; only HOME shows them, one at a time
+ * in the message area, so they wait while the Shell, the notebook, the
+ * accusation, or the endings are on screen.
+ *
+ * A fatal ERROR has already made Guardian UNAVAILABLE before it was queued,
+ * so the A-12 notice stands for it and the entry itself is not shown. Each
+ * kind of non-fatal ERROR (MONITOR, LOG) is shown once per session.
+ */
+#define EVENT_LINE_MAX 160
+#define EVENT_LINE_COLUMNS (SCREEN_MIN_COLS - 8)  /* message text starts at column 4 */
+
+static bool monitor_error_shown = false;
+static bool log_error_shown = false;
+static wchar_t event_line2[EVENT_LINE_MAX];
+static wchar_t dropped_line[EVENT_LINE_MAX];
+
+/* 11.2: MONITOR and LOG are non-fatal; IPC, INVALID_MESSAGE and unknown codes are fatal. */
+static bool guardian_error_is_fatal(int code)
+{
+    return code != GUARDIAN_ERR_MONITOR && code != GUARDIAN_ERR_LOG;
+}
+
+/* Cut text so it fits EVENT_LINE_COLUMNS screen columns, ending with "…" when cut. */
+static void fit_event_line(wchar_t *text)
+{
+    int columns = 0;
+    for (size_t i = 0; text[i] != L'\0'; ++i) {
+        int width = wcwidth(text[i]);
+        columns += width > 0 ? width : 1;
+        if (columns > EVENT_LINE_COLUMNS) {
+            while (i > 0 && columns > EVENT_LINE_COLUMNS - 1) {
+                --i;
+                width = wcwidth(text[i]);
+                columns -= width > 0 ? width : 1;
+            }
+            text[i] = L'…';
+            text[i + 1] = L'\0';
+            return;
+        }
+    }
+}
+
+/* Open the next non-fatal Guardian ERROR not shown yet; fatal ones are covered by A-12. */
+static bool open_guardian_error(void)
+{
+    GuardianEvent event;
+    while (game_guardian_pop_event_type(GUARDIAN_EVENT_ERROR, &event) == 1) {
+        if (guardian_error_is_fatal(event.value)) continue;
+        if (event.value == GUARDIAN_ERR_MONITOR) {
+            if (monitor_error_shown) continue;
+            monitor_error_shown = true;
+            open_inspect_message(L"Guardian의 파일 감시가 중단되었습니다.", L"조사는 계속할 수 있습니다.");
+        } else {
+            if (log_error_shown) continue;
+            log_error_shown = true;
+            open_inspect_message(L"Guardian 기록을 남기지 못했습니다.", L"조사는 계속할 수 있습니다.");
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool open_file_changed(void)
+{
+    GuardianEvent event;
+    if (game_guardian_pop_event_type(GUARDIAN_EVENT_FILE_CHANGED, &event) != 1) return false;
+
+    const wchar_t *action;
+    switch (event.value) {
+    case GUARDIAN_FILE_CREATED: action = L"생성되었습니다"; break;
+    case GUARDIAN_FILE_MODIFIED: action = L"수정되었습니다"; break;
+    case GUARDIAN_FILE_DELETED: action = L"삭제되었습니다"; break;
+    default: action = L"변경되었습니다"; break;  /* not in 3.6; the thread never queues it */
+    }
+    /* The path is relative to the watch path (3.6), UTF-8 under the game's locale. */
+    wchar_t path[GUARDIAN_MESSAGE_MAX];
+    event.message[GUARDIAN_MESSAGE_MAX - 1] = '\0';
+    if (mbstowcs(path, event.message, COUNT_OF(path)) == (size_t)-1) {
+        path[0] = L'?';
+        path[1] = L'\0';
+    }
+    path[COUNT_OF(path) - 1] = L'\0';
+    swprintf(event_line2, COUNT_OF(event_line2), L"Evidence/%ls 파일이 %ls.", path, action);
+    fit_event_line(event_line2);
+    open_inspect_message(L"Guardian이 Evidence 폴더의 변화를 감지했습니다.", event_line2);
+    return true;
+}
+
+/* 10.5: one summary line for events dropped by queue overflow. */
+static bool open_dropped_summary(void)
+{
+    unsigned long dropped = game_guardian_take_dropped();
+    if (dropped == 0) return false;
+    swprintf(dropped_line, COUNT_OF(dropped_line), L"외 %lu건의 변경이 더 감지되었습니다.", dropped);
+    open_inspect_message(dropped_line, L"");
+    return true;
+}
+
+/*
+ * HOME only, when no message is open: open the next pending message and
+ * return true, or return false when nothing is pending. Order: the Guardian
+ * notice (A-12, stands for a fatal ERROR), non-fatal Guardian ERROR, the
+ * A-11 event, FILE_CHANGED, then the dropped-events summary (guide.md A8).
+ */
+static bool open_next_home_message(void)
+{
+    if (guardian_notice_due()) {
+        open_guardian_notice();
+        return true;
+    }
+    if (open_guardian_error()) return true;
+    if (investigation_event_pending) {
+        investigation_event_pending = false;
+        open_inspect_message(L"현장에 남겨진 주요 흔적을 확인했다. 이제 작업실의 컴퓨터를 조사해야겠다.", L"");
+        return true;
+    }
+    if (open_file_changed()) return true;
+    return open_dropped_summary();
+}
 
 static bool is_close_key(int key)
 {
@@ -800,14 +921,8 @@ static enum GameState home_handle_key(int key, bool *quit)
     if (inspect.open) {
         /* Movement and interaction stay blocked until SPACE or ENTER (story.md 9.2). */
         if (is_close_key(key)) {
-            if (guardian_notice_due()) {
-                open_guardian_notice();
-            } else if (investigation_event_pending) {
-                investigation_event_pending = false;
-                open_inspect_message(L"현장에 남겨진 주요 흔적을 확인했다. 이제 작업실의 컴퓨터를 조사해야겠다.", L"");
-            } else {
-                inspect.open = false;
-            }
+            inspect.open = false;
+            (void)open_next_home_message();
             status_message = L"";
             draw_house(status_message);
         }
@@ -885,8 +1000,8 @@ int main(void)
         }
         /* interfaces.md 10.8: revoke access on each iteration in a non-Shell state. */
         game_guardian_apply_revocation();
-        if (state == STATE_HOME && !inspect.open && guardian_notice_due()) {
-            open_guardian_notice();
+        /* A-12, A-20: pending messages open in HOME without a key. */
+        if (state == STATE_HOME && !inspect.open && open_next_home_message()) {
             draw_house(status_message);
         }
         int key = getch();

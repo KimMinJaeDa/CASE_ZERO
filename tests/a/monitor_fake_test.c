@@ -142,6 +142,23 @@ int main(void)
     finish();
     printf("PASS: queue cap %d, oldest dropped (8), MONITOR/LOG errors non-fatal\n", GAME_EVENT_QUEUE_CAP);
 
+    /* A-20: pop by type takes the oldest of that type and keeps the rest in order. */
+    fresh();
+    fake_push_event(GUARDIAN_EVENT_FILE_CHANGED, GUARDIAN_FILE_CREATED, "", "a.txt");
+    fake_push_event(GUARDIAN_EVENT_ERROR, GUARDIAN_ERR_MONITOR, "", "감시 오류");
+    fake_push_event(GUARDIAN_EVENT_FILE_CHANGED, GUARDIAN_FILE_DELETED, "", "b.txt");
+    fake_push_event(GUARDIAN_EVENT_ERROR, GUARDIAN_ERR_LOG, "", "로그 오류");
+    settle();
+    CHECK(game_guardian_pop_event_type(GUARDIAN_EVENT_ERROR, NULL) == 0);
+    CHECK(game_guardian_pop_event_type(GUARDIAN_EVENT_ERROR, &event) == 1 && event.value == GUARDIAN_ERR_MONITOR);
+    CHECK(game_guardian_pop_event_type(GUARDIAN_EVENT_ERROR, &event) == 1 && event.value == GUARDIAN_ERR_LOG);
+    CHECK(game_guardian_pop_event_type(GUARDIAN_EVENT_ERROR, &event) == 0);
+    CHECK(game_guardian_pop_event_type(GUARDIAN_EVENT_FILE_CHANGED, &event) == 1 && strcmp(event.message, "a.txt") == 0);
+    CHECK(game_guardian_pop_event(&event) == 1 && strcmp(event.message, "b.txt") == 0);
+    CHECK(game_guardian_pop_event_type(GUARDIAN_EVENT_FILE_CHANGED, &event) == 0);
+    finish();
+    printf("PASS: pop by type: ERROR first, FILE_CHANGED order kept\n");
+
     /* A fatal ERROR into a full queue: kept, one non-fatal dropped, UNAVAILABLE. */
     fresh();
     for (int i = 0; i < GAME_EVENT_QUEUE_CAP; ++i) {

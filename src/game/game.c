@@ -247,9 +247,9 @@ enum ShellExit game_run_shell(const char *case_directory)
     timeout(GAME_INPUT_TIMEOUT_MS);
     game_guardian_apply_revocation(); /* 10.8: right after shell_run() returns */
     /*
-     * [Not connected] A-20 shows queued Guardian events in HOME (10.5).
-     * The main thread never calls guardian_poll_event(); the Game Monitor
-     * Thread is the only receiver (7.7, 10.7).
+     * Queued Guardian events are shown by HOME (A-20, main.c) on its next
+     * loop pass. The main thread never calls guardian_poll_event(); the Game
+     * Monitor Thread is the only receiver (7.7, 10.7).
      */
     return result;
 }
@@ -721,6 +721,24 @@ int game_guardian_pop_event(GuardianEvent *event)
                 (monitor.queue_length - 1) * sizeof(monitor.queue[0]));
         --monitor.queue_length;
         popped = 1;
+    }
+    monitor_unlock();
+    return popped;
+}
+
+int game_guardian_pop_event_type(int type, GuardianEvent *event)
+{
+    if (event == NULL) return 0;
+    monitor_lock();
+    int popped = 0;
+    for (size_t i = 0; i < monitor.queue_length; ++i) {
+        if (monitor.queue[i].type != type) continue;
+        *event = monitor.queue[i];
+        memmove(&monitor.queue[i], &monitor.queue[i + 1],
+                (monitor.queue_length - i - 1) * sizeof(monitor.queue[0]));
+        --monitor.queue_length;
+        popped = 1;
+        break;
     }
     monitor_unlock();
     return popped;
