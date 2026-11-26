@@ -258,12 +258,16 @@ int main(void)
     CHECK(game_guardian_unavailable());
     CHECK(capture_access == 1); /* the thread never touches the Shell */
     int sends = fake_send_count();
-    CHECK(unlock() == SHELL_HOOK_FAILED);
-    CHECK_MESSAGE(RESTART);
-    CHECK(capture_access == 0);
+    /* 10.6 step 1 comes before step 2: already approved -> ACCEPTED, no IPC. */
+    CHECK(unlock() == SHELL_HOOK_ACCEPTED);
+    CHECK_MESSAGE("Evidence 해제가 이미 승인되었습니다.");
+    CHECK(capture_access == 0); /* 10.8: still turned off inside the hook */
     CHECK(fake_send_count() == sends);
     CHECK(game_guardian_authorized()); /* approval history stays; access does not */
-    printf("ok   Guardian lost after approval -> request_unlock FAILED, revokes access, no IPC\n");
+    CHECK(unlock() == SHELL_HOOK_ACCEPTED); /* calling again gives the same answer */
+    CHECK_MESSAGE("Evidence 해제가 이미 승인되었습니다.");
+    CHECK(capture_access == 0 && fake_send_count() == sends);
+    printf("ok   UNAVAILABLE after approval -> request_unlock ACCEPTED again, revokes access, no IPC\n");
 
     CHECK(shell_set_evidence_access(1) == 0); /* reopen to see submit_evidence revoke too */
     CHECK(submit("E-01") == SHELL_HOOK_FAILED);

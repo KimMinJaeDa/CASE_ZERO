@@ -273,15 +273,17 @@ static int hook_request_unlock(void *context, char *message, size_t message_size
 {
     (void)context;
     /*
-     * UNAVAILABLE comes before "already approved": when both hold, the hook
-     * returns FAILED and turns access off here (10.4, 10.8, 11.1 rule 2).
+     * 10.6 order: 1. already approved -> ACCEPTED (no IPC), 2. UNAVAILABLE -> FAILED.
      * guardian_authorized records the approval; it does not mean access is on.
+     * If Guardian is already UNAVAILABLE, access is still turned off here,
+     * inside the hook (10.8, 11.1 rule 2).
      */
-    if (game_guardian_unavailable()) return hook_failed(message, message_size);
     if (guardian_authorized) {
+        game_guardian_apply_revocation();
         write_hook_message(message, message_size, HOOK_ALREADY_APPROVED);
         return SHELL_HOOK_ACCEPTED;
     }
+    if (game_guardian_unavailable()) return hook_failed(message, message_size);
 
     GuardianEvent reply;
     if (game_guardian_unlock(&reply) != 0) return hook_failed(message, message_size);
