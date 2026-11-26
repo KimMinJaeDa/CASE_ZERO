@@ -257,10 +257,20 @@ int main(void)
     for (int i = 0; i < 50 && !game_guardian_unavailable(); ++i) test_sleep_ms(10);
     CHECK(game_guardian_unavailable());
     CHECK(capture_access == 1); /* the thread never touches the Shell */
+    int sends = fake_send_count();
+    CHECK(unlock() == SHELL_HOOK_FAILED);
+    CHECK_MESSAGE(RESTART);
+    CHECK(capture_access == 0);
+    CHECK(fake_send_count() == sends);
+    CHECK(game_guardian_authorized()); /* approval history stays; access does not */
+    printf("ok   Guardian lost after approval -> request_unlock FAILED, revokes access, no IPC\n");
+
+    CHECK(shell_set_evidence_access(1) == 0); /* reopen to see submit_evidence revoke too */
     CHECK(submit("E-01") == SHELL_HOOK_FAILED);
     CHECK_MESSAGE(RESTART);
     CHECK(capture_access == 0);
-    printf("ok   Guardian lost after approval -> the next hook revokes access\n");
+    CHECK(fake_send_count() == sends);
+    printf("ok   Guardian lost after approval -> submit_evidence FAILED, revokes access\n");
     finish();
 
     evidence_cleanup();

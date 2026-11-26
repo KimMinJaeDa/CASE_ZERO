@@ -272,11 +272,16 @@ static int hook_submit_evidence(void *context, const char *evidence_id,
 static int hook_request_unlock(void *context, char *message, size_t message_size)
 {
     (void)context;
+    /*
+     * UNAVAILABLE comes before "already approved": when both hold, the hook
+     * returns FAILED and turns access off here (10.4, 10.8, 11.1 rule 2).
+     * guardian_authorized records the approval; it does not mean access is on.
+     */
+    if (game_guardian_unavailable()) return hook_failed(message, message_size);
     if (guardian_authorized) {
         write_hook_message(message, message_size, HOOK_ALREADY_APPROVED);
         return SHELL_HOOK_ACCEPTED;
     }
-    if (game_guardian_unavailable()) return hook_failed(message, message_size);
 
     GuardianEvent reply;
     if (game_guardian_unlock(&reply) != 0) return hook_failed(message, message_size);
