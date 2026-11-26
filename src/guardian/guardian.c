@@ -1,5 +1,6 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include "guardian.h"
+#include "evidence_policy.h"
 #include "ipc.h"
 #include "monitor.h"
 
@@ -26,6 +27,10 @@ enum {
 
 static int guardian_socket = -1;
 static pid_t guardian_pid = -1;
+/* 게임 감시 스레드가 사용하고, join 이후 guardian_stop()에서 초기화한다. */
+static bool guardian_receive_failed;
+
+static const char rejected_evidence[] = "증거로 인정되지 않음";
 
 static int64_t monotonic_ms(void)
 {
@@ -55,8 +60,20 @@ static int receive_packet(int fd, GuardianMessage *packet, int flags)
     struct iovec data = { .iov_base = packet, .iov_len = sizeof *packet };
     struct msghdr message = { .msg_iov = &data, .msg_iovlen = 1 };
     ssize_t count = recvmsg(fd, &message, flags);
-    if (count <= 0) {
-        return (int)count;
+    if (count < 0) {
+        return -1;
+    }
+    if (count == 0) {
+        /* SOCK_SEQPACKET은 길이 0인 패킷도 수신할 수 있다. */
+        struct pollfd peer = { .fd = fd, .events = POLLRDHUP };
+        if (poll(&peer, 1, 0) == -1) {
+            return -1;
+        }
+        if (peer.revents & (POLLRDHUP | POLLHUP)) {
+            return 0;
+        }
+        errno = EPROTO;
+        return -1;
     }
     if (count != sizeof *packet || (message.msg_flags & MSG_TRUNC) ||
         memchr(packet->evidence_id, '\0', sizeof packet->evidence_id) == NULL ||
@@ -189,6 +206,86 @@ static bool valid_shutdown(const GuardianMessage *command)
            all_zero(command->data, sizeof command->data);
 }
 
+static void register_evidence(const char *id, bool registered[],
+                              GuardianMessage *reply)
+{
+    reply->type = MSG_REGISTER_RESULT;
+    memcpy(reply->evidence_id, id, strlen(id) + 1);
+    for (size_t index = 0; index < EVIDENCE_REQUIRED_COUNT; ++index) {
+        if (strcmp(id, EVIDENCE_REQUIRED[index].id) == 0) {
+            registered[index] = true;
+            reply->value = 1;
+            break;
+        }
+    }
+    const char *description = reply->value ? "증거 등록 승인" : rejected_evidence;
+    memcpy(reply->data, description, strlen(description) + 1);
+}
+
+static bool unlock_allowed(const bool registered[])
+{
+    for (size_t index = 0; index < EVIDENCE_REQUIRED_COUNT; ++index) {
+        if (!registered[index]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool handle_request(const GuardianMessage *request, bool registered[],
+                           GuardianMessage *reply)
+{
+    if (request->value != 0 || !all_zero(request->data, sizeof request->data)) {
+        return false;
+    }
+
+    switch (request->type) {
+    case MSG_REGISTER_EVIDENCE:
+        if (request->evidence_id[0] == '\0') {
+            return false;
+        }
+        register_evidence(request->evidence_id, registered, reply);
+        return true;
+    case MSG_UNLOCK_REQUEST: {
+        if (!all_zero(request->evidence_id, sizeof request->evidence_id)) {
+            return false;
+        }
+        reply->type = MSG_UNLOCK_RESULT;
+        reply->value = unlock_allowed(registered);
+        const char *description = reply->value ? "해제 승인" : "필수 증거가 부족합니다";
+        memcpy(reply->data, description, strlen(description) + 1);
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+static int serve_requests(int fd)
+{
+    bool registered[EVIDENCE_REQUIRED_COUNT] = { false };
+    for (;;) {
+        GuardianMessage request;
+        int received = receive_child_command(fd, &request);
+        if (received == 0 || (received == 1 && valid_shutdown(&request))) {
+            return 0;
+        }
+
+        GuardianMessage reply = {0};
+        bool valid = received == 1 && handle_request(&request, registered, &reply);
+        if (!valid) {
+            bool io_error = received == -1 && errno != EPROTO;
+            reply.type = MSG_ERROR;
+            reply.value = io_error ? GUARDIAN_ERR_IPC : GUARDIAN_ERR_INVALID_MESSAGE;
+            const char *description = io_error ? "Guardian IPC 수신 오류" : "잘못된 Guardian 요청";
+            memcpy(reply.data, description, strlen(description) + 1);
+        }
+        if (send_packet(fd, &reply) == -1 || !valid) {
+            return -1;
+        }
+    }
+}
+
 static _Noreturn void run_child(int fd, int parent_fd)
 {
     if (ignore_child_signals() == -1 || close(parent_fd) == -1) {
@@ -223,11 +320,7 @@ static _Noreturn void run_child(int fd, int parent_fd)
         goto cleanup;
     }
 
-    /* C2 처리 범위는 시작·종료다. 이벤트 전달은 C4 후속에서 연결한다. */
-    int received = receive_child_command(fd, &command);
-    if (received == 0 || (received == 1 && valid_shutdown(&command))) {
-        status = EXIT_SUCCESS;
-    }
+    status = serve_requests(fd) == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 
 cleanup:
     if (monitor_stop(&monitor) == -1) {
@@ -312,7 +405,7 @@ int guardian_start(const char *watch_path)
     memcpy(command.data, watch_path, strlen(watch_path) + 1);
 
     int sockets[2];
-    if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sockets) == -1) {
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets) == -1) {
         return -1;
     }
     pid_t child = fork();
@@ -341,44 +434,146 @@ int guardian_start(const char *watch_path)
     return 0;
 }
 
-/* C1 스텁: 증거를 전송하거나 등록하지 않고 -1을 반환한다. */
+static int send_request(const GuardianMessage *request)
+{
+    if (guardian_socket < 0 || guardian_receive_failed) {
+        errno = ENOTCONN;
+        return -1;
+    }
+    return send_packet(guardian_socket, request);
+}
+
 int guardian_submit_evidence(const char *evidence_id)
 {
-    (void)evidence_id;
-    return -1;
+    GuardianMessage request = { .type = MSG_REGISTER_EVIDENCE };
+    if (evidence_id == NULL || evidence_id[0] == '\0') {
+        errno = EINVAL;
+        return -1;
+    }
+    size_t length = strnlen(evidence_id, sizeof request.evidence_id);
+    if (length == sizeof request.evidence_id) {
+        errno = EINVAL;
+        return -1;
+    }
+    memcpy(request.evidence_id, evidence_id, length + 1);
+    return send_request(&request);
 }
 
-/* C1 스텁: 해제 요청을 전송하지 않으며, 접근을 승인하지 않는다. */
 int guardian_request_unlock(void)
 {
-    return -1;
+    const GuardianMessage request = { .type = MSG_UNLOCK_REQUEST };
+    return send_request(&request);
 }
 
-/* C1 스텁: 로그 요청을 전송하지 않고 -1을 반환한다. */
+/* C5 스텁: 로그를 요청하지 않는다. */
 int guardian_request_log(void)
 {
     return -1;
 }
 
-/*
- * C1 스텁: 지정 시간 동안 기다린 뒤 이벤트 없음(0)을 반환한다.
- * event의 내용은 변경하지 않는다.
- * timeout_ms가 0이면 즉시 반환하고, -1이면 시그널까지 대기한다.
- * NULL 인자는 -1, 시그널에 의한 대기 중단(EINTR)은 0을 반환한다.
- */
+static int reply_event_type(const GuardianMessage *reply)
+{
+    if (reply->type == MSG_REGISTER_RESULT) {
+        if (reply->evidence_id[0] != '\0' &&
+            (reply->value == 1 ||
+             (reply->value == 0 && strcmp(reply->data, rejected_evidence) == 0))) {
+            return GUARDIAN_EVENT_REGISTER_RESULT;
+        }
+        return 0;
+    }
+
+    if (!all_zero(reply->evidence_id, sizeof reply->evidence_id)) {
+        return 0;
+    }
+    switch (reply->type) {
+    case MSG_UNLOCK_RESULT:
+        return (reply->value == 0 || reply->value == 1) ? GUARDIAN_EVENT_UNLOCK_RESULT : 0;
+    case MSG_FILE_CHANGED:
+        switch (reply->value) {
+        case GUARDIAN_FILE_CREATED:
+        case GUARDIAN_FILE_MODIFIED:
+        case GUARDIAN_FILE_DELETED:
+            return GUARDIAN_EVENT_FILE_CHANGED;
+        default:
+            return 0;
+        }
+    case MSG_ERROR:
+        switch (reply->value) {
+        case GUARDIAN_ERR_IPC:
+        case GUARDIAN_ERR_INVALID_MESSAGE:
+        case GUARDIAN_ERR_MONITOR:
+        case GUARDIAN_ERR_LOG:
+            return GUARDIAN_EVENT_ERROR;
+        default:
+            return 0;
+        }
+    case MSG_LOG_ENTRY:
+        return reply->value == 0 ? GUARDIAN_EVENT_LOG_ENTRY : 0;
+    case MSG_LOG_END:
+        return (reply->value >= 0 && reply->value <= GUARDIAN_LOG_QUERY_MAX &&
+                all_zero(reply->data, sizeof reply->data)) ? GUARDIAN_EVENT_LOG_END : 0;
+    default:
+        return 0;
+    }
+}
+
+static int invalid_message_event(GuardianEvent *event)
+{
+    *event = (GuardianEvent){
+        .type = GUARDIAN_EVENT_ERROR,
+        .value = GUARDIAN_ERR_INVALID_MESSAGE,
+        .message = "잘못된 Guardian 응답"
+    };
+    return 1;
+}
+
 int guardian_poll_event(int timeout_ms, GuardianEvent *event)
 {
-    if (event == NULL) {
+    if (event == NULL || timeout_ms < -1) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (guardian_socket < 0 || guardian_receive_failed) {
+        errno = ENOTCONN;
         return -1;
     }
 
-    int result = poll(NULL, 0, timeout_ms);
-
-    if (result < 0 && errno != EINTR) {
+    struct pollfd socket = { .fd = guardian_socket, .events = POLLIN };
+    int ready = poll(&socket, 1, timeout_ms);
+    if (ready == 0 || (ready < 0 && errno == EINTR)) {
+        return 0;
+    }
+    if (ready < 0) {
+        guardian_receive_failed = true;
         return -1;
     }
 
-    return 0;
+    GuardianMessage reply;
+    int received = receive_packet(guardian_socket, &reply, MSG_DONTWAIT);
+    if (received < 0 && (errno == EINTR ||
+        ((errno == EAGAIN || errno == EWOULDBLOCK) &&
+         !(socket.revents & (POLLERR | POLLHUP | POLLNVAL))))) {
+        return 0;
+    }
+    if (received < 0 && errno == EPROTO) {
+        return invalid_message_event(event);
+    }
+    if (received <= 0) {
+        guardian_receive_failed = true;
+        if (received == 0) {
+            errno = ECONNRESET;
+        }
+        return -1;
+    }
+
+    int type = reply_event_type(&reply);
+    if (type == 0) {
+        return invalid_message_event(event);
+    }
+    *event = (GuardianEvent){ .type = type, .value = reply.value };
+    memcpy(event->evidence_id, reply.evidence_id, strlen(reply.evidence_id) + 1);
+    memcpy(event->message, reply.data, strlen(reply.data) + 1);
+    return 1;
 }
 
 void guardian_stop(void)
@@ -397,4 +592,5 @@ void guardian_stop(void)
     close_parent_socket(guardian_socket);
     guardian_socket = -1;
     guardian_pid = -1;
+    guardian_receive_failed = false;
 }
