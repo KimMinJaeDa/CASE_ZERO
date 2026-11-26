@@ -203,27 +203,102 @@ static void write_hook_message(char *message, size_t message_size, const char *t
 }
 
 /*
- * The Guardian Process and the Game Monitor Thread run, but the hooks do not
- * send requests yet (A-19). Until then both requests fail without committing
- * anything, the same way as the UNAVAILABLE state (10.4).
- * [Not connected] A-19 replaces these with the Game Monitor Thread request path (10.3, 10.6).
+ * A-19 (10.3, 10.6): the hooks send through the Game Monitor Thread and wait
+ * for Guardian's reply. A 0 from guardian_submit_evidence() or
+ * guardian_request_unlock() means only "sent"; the judgment is the value of
+ * the REGISTER_RESULT / UNLOCK_RESULT that comes back.
  */
-static const char HOOK_GUARDIAN_NOT_CONNECTED[] = "Guardian이 아직 연결되지 않았습니다.";
+
+/* 10.4: Guardian is unavailable for the session; same wording as the HOME notice (A-12). */
+static const char HOOK_GUARDIAN_RESTART[] = "Guardian과 연결이 끊겼습니다.\n게임을 다시 시작해 주세요.";
+/* 10.6 request_unlock step 1: already authorized, no IPC. */
+static const char HOOK_ALREADY_APPROVED[] = "Evidence 해제가 이미 승인되었습니다.";
+
+/* Set only on the main thread, inside request_unlock, after UNLOCK_RESULT(1) (11.1 rule 1). */
+static bool guardian_authorized = false;
+
+static void monitor_mark_unavailable(void);
+
+bool game_guardian_authorized(void)
+{
+    return guardian_authorized;
+}
+
+/*
+ * FAILED path. A quit request (10.3) is not a Guardian fault and leaves the
+ * message empty, because the Shell returns SHELL_EXIT_QUIT right away.
+ * Otherwise Guardian is UNAVAILABLE (or the thread is not running): turn
+ * access off here, inside the hook (10.8), and ask for a restart (10.4).
+ */
+static int hook_failed(char *message, size_t message_size)
+{
+    game_guardian_apply_revocation();
+    write_hook_message(message, message_size,
+                       game_quit_requested() != 0 ? "" : HOOK_GUARDIAN_RESTART);
+    return SHELL_HOOK_FAILED;
+}
+
+/* Fatal condition found by the hook itself (10.6, 11.2): UNAVAILABLE, then FAILED. */
+static int hook_fatal(char *message, size_t message_size)
+{
+    monitor_mark_unavailable();
+    return hook_failed(message, message_size);
+}
 
 static int hook_submit_evidence(void *context, const char *evidence_id,
                                 char *message, size_t message_size)
 {
     (void)context;
-    (void)evidence_id;
-    write_hook_message(message, message_size, HOOK_GUARDIAN_NOT_CONNECTED);
-    return SHELL_HOOK_FAILED;
+    if (game_guardian_unavailable()) return hook_failed(message, message_size);
+
+    GuardianEvent reply;
+    if (game_guardian_register(evidence_id, &reply) != 0) return hook_failed(message, message_size);
+
+    /* game_guardian_register() already checked the type and the echoed ID (10.2). */
+    bool none = strcmp(evidence_id, EVIDENCE_ID_NONE) == 0;
+    if (reply.value == 1 && !none) {
+        write_hook_message(message, message_size, reply.message);
+        return SHELL_HOOK_ACCEPTED;
+    }
+    if (reply.value == 0) {
+        /* Non-fatal (11.2): one line with Guardian's judgment, "증거로 인정되지 않음". */
+        write_hook_message(message, message_size, reply.message);
+        return SHELL_HOOK_REFUSED;
+    }
+    /* value 1 for EVIDENCE_ID_NONE, or a value outside 0/1 (3.6): protocol violation. */
+    return hook_fatal(message, message_size);
 }
 
 static int hook_request_unlock(void *context, char *message, size_t message_size)
 {
     (void)context;
-    write_hook_message(message, message_size, HOOK_GUARDIAN_NOT_CONNECTED);
-    return SHELL_HOOK_FAILED;
+    if (guardian_authorized) {
+        write_hook_message(message, message_size, HOOK_ALREADY_APPROVED);
+        return SHELL_HOOK_ACCEPTED;
+    }
+    if (game_guardian_unavailable()) return hook_failed(message, message_size);
+
+    GuardianEvent reply;
+    if (game_guardian_unlock(&reply) != 0) return hook_failed(message, message_size);
+
+    if (reply.value == 1) {
+        /* 1 is always a valid argument (6.2); a failure would leave access off. */
+        if (shell_set_evidence_access(1) != 0) return hook_fatal(message, message_size);
+        guardian_authorized = true;
+        write_hook_message(message, message_size, reply.message);
+        return SHELL_HOOK_ACCEPTED;
+    }
+    if (reply.value == 0) {
+        int complete = evidence_is_complete();
+        if (complete == 0) {
+            /* Defensive (6.4): the automatic trigger only calls this when complete. */
+            write_hook_message(message, message_size, reply.message);
+            return SHELL_HOOK_REFUSED;
+        }
+        /* Denied although B's registry is complete: the stores disagree (11.2). */
+        return hook_fatal(message, message_size);
+    }
+    return hook_fatal(message, message_size); /* value outside 0/1 (3.6) */
 }
 
 static int hook_quit_requested(void *context)
@@ -327,6 +402,15 @@ static void monitor_set_unavailable(void)
 {
     monitor.unavailable = true;
     monitor_broadcast();
+}
+
+/* Main thread, mutex not held: a hook found a fatal condition in a reply (10.6). */
+static void monitor_mark_unavailable(void)
+{
+    monitor_lock();
+    monitor.unavailable = true;
+    if (monitor.cond_ready) monitor_broadcast();
+    monitor_unlock();
 }
 
 static long long monotonic_ms(void)

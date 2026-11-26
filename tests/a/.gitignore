@@ -3,3 +3,4 @@ monitor-stub-test
 monitor-fake-test
 shutdown-join-test
 case01-guardian-lost
+hook-test
