@@ -56,3 +56,20 @@ cc -std=c11 -Wall -Wextra -Wpedantic -Werror -O2 -DNDEBUG -pthread \
 - 테스트 실행 파일에서만 START_RESULT를 바꿔 메시지 검증과 시작 제한 시간을 검사한다.
 - 부모 SIGKILL 후 EOF 종료, 자식 비정상 종료, 정지된 자식의 강제 회수를 검사한다.
 - 기존 test_stub은 C1 스텁을 검증한 드라이버다. C2 실행은 위 드라이버를 사용한다.
+
+# C3 Guardian IPC 단독 테스트
+
+저장소 루트에서 아래 명령으로 C3의 실제 부모·자식 통신과 판정을 검증한다.
+전송 결함 주입은 테스트 실행 파일에만 링크한다.
+
+```bash
+build_dir=$(mktemp -d)
+cc -std=c11 -Wall -Wextra -Wpedantic -Werror -O2 -DNDEBUG -pthread \
+   -Isrc/guardian -Isrc/evidence src/guardian/guardian.c \
+   src/guardian/monitor.c tests/guardian/test_ipc.c \
+   -Wl,--wrap=send -o "$build_dir/test_ipc"
+(cd "$build_dir" && timeout 15s ./test_ipc)
+```
+
+증거 0~3개 해제 판정, 중복 제출, 비증거 거부와 ID 일치, 양방향 메시지
+검증, EAGAIN, 자식 종료 후 수신 실패, 새 세션 초기화를 확인한다.
