@@ -8,6 +8,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,11 +25,11 @@ struct GuardianMonitor {
     atomic_int stop_requested;
     atomic_int thread_finished;
     size_t received_bytes;
-    MonitorEvent pending_event;
+    GuardianMonitorEvent pending_event;
 };
 
-_Static_assert(sizeof(MonitorEvent) <= PIPE_BUF,
-               "MonitorEvent must fit in an atomic pipe write");
+_Static_assert(sizeof(GuardianMonitorEvent) <= PIPE_BUF,
+               "GuardianMonitorEvent must fit in an atomic pipe write");
 
 /* Linux에서 닫은 FD는 재시도하지 않으며 중복 정리를 방지한다. */
 static int close_fd(int *fd)
@@ -75,7 +76,7 @@ static int release_resources(GuardianMonitor *monitor)
 }
 
 /* 결과 파이프가 가득 차도 종료용 FD로 대기를 깨울 수 있다. */
-static int emit_event(GuardianMonitor *monitor, const MonitorEvent *event)
+static int emit_event(GuardianMonitor *monitor, const GuardianMonitorEvent *event)
 {
     while (!atomic_load(&monitor->stop_requested)) {
         ssize_t count = write(monitor->event_pipe[1], event, sizeof *event);
@@ -122,8 +123,8 @@ static int emit_event(GuardianMonitor *monitor, const MonitorEvent *event)
 
 static void report_error(GuardianMonitor *monitor, int error_code)
 {
-    MonitorEvent event = {
-        .type = MONITOR_ERROR,
+    GuardianMonitorEvent event = {
+        .type = GUARDIAN_MONITOR_ERROR,
         .error_code = error_code
     };
 
@@ -156,18 +157,18 @@ static int forward_change(GuardianMonitor *monitor,
     }
 
     size_t length = (size_t)(end - change->name);
-    if (length >= MONITOR_PATH_MAX) {
+    if (length >= GUARDIAN_MONITOR_PATH_MAX) {
         errno = ENAMETOOLONG;
         return -1;
     }
 
-    MonitorEvent event = {0};
+    GuardianMonitorEvent event = {0};
     if (change->mask & (IN_CREATE | IN_MOVED_TO)) {
-        event.type = MONITOR_CREATED;
+        event.type = GUARDIAN_MONITOR_CREATED;
     } else if (change->mask & (IN_DELETE | IN_MOVED_FROM)) {
-        event.type = MONITOR_DELETED;
+        event.type = GUARDIAN_MONITOR_DELETED;
     } else if (change->mask & IN_MODIFY) {
-        event.type = MONITOR_MODIFIED;
+        event.type = GUARDIAN_MONITOR_MODIFIED;
     } else {
         return 0;
     }
@@ -249,7 +250,7 @@ finished:
     return NULL;
 }
 
-GuardianMonitor *monitor_start(const char *path)
+GuardianMonitor *guardian_monitor_start(const char *path)
 {
     if (path == NULL || path[0] == '\0') {
         errno = EINVAL;
@@ -310,7 +311,7 @@ failed:
     }
 }
 
-int monitor_event_fd(const GuardianMonitor *monitor)
+int guardian_monitor_event_fd(const GuardianMonitor *monitor)
 {
     if (monitor == NULL) {
         errno = EINVAL;
@@ -319,7 +320,7 @@ int monitor_event_fd(const GuardianMonitor *monitor)
     return monitor->event_pipe[0];
 }
 
-int monitor_next_event(GuardianMonitor *monitor, MonitorEvent *event)
+int guardian_monitor_next_event(GuardianMonitor *monitor, GuardianMonitorEvent *event)
 {
     if (monitor == NULL || event == NULL) {
         errno = EINVAL;
@@ -327,10 +328,11 @@ int monitor_next_event(GuardianMonitor *monitor, MonitorEvent *event)
     }
 
     unsigned char *buffer = (unsigned char *)&monitor->pending_event;
-    while (monitor->received_bytes < sizeof(MonitorEvent)) {
+    bool finished = false;
+    while (monitor->received_bytes < sizeof(GuardianMonitorEvent)) {
         ssize_t count = read(monitor->event_pipe[0],
                             buffer + monitor->received_bytes,
-                            sizeof(MonitorEvent) - monitor->received_bytes);
+                            sizeof(GuardianMonitorEvent) - monitor->received_bytes);
         if (count > 0) {
             monitor->received_bytes += (size_t)count;
             continue;
@@ -343,11 +345,16 @@ int monitor_next_event(GuardianMonitor *monitor, MonitorEvent *event)
             continue;
         }
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            if (atomic_load(&monitor->thread_finished)) {
+            if (finished) {
                 errno = EPIPE;
                 return -1;
             }
-            return 0;
+            finished = atomic_load(&monitor->thread_finished);
+            if (!finished) {
+                return 0;
+            }
+            /* 종료 직전에 기록된 마지막 이벤트가 있는지 다시 읽는다. */
+            continue;
         }
         return -1;
     }
@@ -357,7 +364,7 @@ int monitor_next_event(GuardianMonitor *monitor, MonitorEvent *event)
     return 1;
 }
 
-int monitor_stop(GuardianMonitor **handle)
+int guardian_monitor_stop(GuardianMonitor **handle)
 {
     if (handle == NULL) {
         errno = EINVAL;

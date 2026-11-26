@@ -294,8 +294,8 @@ static void prepare_monitor_error(GuardianMessage *packet, int error)
 static bool read_monitor_event(GuardianMonitor *monitor, int *monitor_fd,
                                GuardianMessage *packet)
 {
-    MonitorEvent event;
-    int received = monitor_next_event(monitor, &event);
+    GuardianMonitorEvent event;
+    int received = guardian_monitor_next_event(monitor, &event);
     if (received == 0) {
         return false;
     }
@@ -303,9 +303,9 @@ static bool read_monitor_event(GuardianMonitor *monitor, int *monitor_fd,
     if (received == 1) {
         int change;
         switch (event.type) {
-        case MONITOR_CREATED: change = GUARDIAN_FILE_CREATED; break;
-        case MONITOR_MODIFIED: change = GUARDIAN_FILE_MODIFIED; break;
-        case MONITOR_DELETED: change = GUARDIAN_FILE_DELETED; break;
+        case GUARDIAN_MONITOR_CREATED: change = GUARDIAN_FILE_CREATED; break;
+        case GUARDIAN_MONITOR_MODIFIED: change = GUARDIAN_FILE_MODIFIED; break;
+        case GUARDIAN_MONITOR_DELETED: change = GUARDIAN_FILE_DELETED; break;
         default: change = 0; break;
         }
         if (change != 0) {
@@ -316,7 +316,7 @@ static bool read_monitor_event(GuardianMonitor *monitor, int *monitor_fd,
     }
 
     int error = received < 0 ? errno :
-                event.type == MONITOR_ERROR ? event.error_code : EPROTO;
+                event.type == GUARDIAN_MONITOR_ERROR ? event.error_code : EPROTO;
     prepare_monitor_error(packet, error);
     *monitor_fd = -1;
     return true;
@@ -336,13 +336,14 @@ static int serve_requests(int fd, GuardianMonitor *monitor)
     bool registered[EVIDENCE_REQUIRED_COUNT] = { false };
     GuardianMessage reply, monitor_packet;
     int reply_state = 0;
-    int monitor_fd = monitor_event_fd(monitor);
+    int monitor_fd = guardian_monitor_event_fd(monitor);
     bool monitor_pending = monitor_fd < 0;
     if (monitor_pending) {
         prepare_monitor_error(&monitor_packet, errno);
     }
 
     for (;;) {
+        /* 응답 송신이 막히면 SHUTDOWN 처리도 밀릴 수 있으며 부모의 2초 제한이 적용된다. */
         struct pollfd fds[] = {
             { .fd = fd, .events = POLLRDHUP |
                                   (reply_state == 0 ? POLLIN : 0) |
@@ -414,7 +415,7 @@ static _Noreturn void run_child(int fd, int parent_fd)
 
     log_fd = open_runtime_log();
     if (log_fd >= 0) {
-        monitor = monitor_start(command.data);
+        monitor = guardian_monitor_start(command.data);
     }
 
     GuardianMessage reply = { .type = MSG_START_RESULT, .value = monitor != NULL };
@@ -432,7 +433,7 @@ static _Noreturn void run_child(int fd, int parent_fd)
     status = serve_requests(fd, monitor) == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 
 cleanup:
-    if (monitor_stop(&monitor) == -1) {
+    if (guardian_monitor_stop(&monitor) == -1) {
         status = EXIT_FAILURE;
     }
     if (log_fd >= 0 && close(log_fd) == -1) {

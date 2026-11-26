@@ -18,13 +18,13 @@ timeout 20s "$build_dir/test_monitor"
 
 ## C 내부 연동 계약
 
-- monitor_start는 Guardian의 fork 이후 자식에서 호출한다. 테스트에서는 단독 프로세스에서 호출한다.
-- monitor_event_fd의 FD는 빌려 쓰는 값이다. 직접 읽거나 닫지 않고 poll에 사용한다.
-- monitor_next_event는 1일 때만 출력이 유효하다. 0은 아직 없음, -1은 오류 또는 감시 종료이며 errno를 확인한다.
-- 이벤트 수신과 monitor_stop은 하나의 소유 스레드에서 직렬로 수행한다.
-- monitor_stop은 종료 요청 → 깨우기 → join → FD 정리 순서다. 포인터가 NULL이면 이미 해제된 상태다. 오류 시 포인터가 남아 있으면 해제되지 않았으므로 유지해야 한다.
-- 스레드 종료만으로 파이프 FD에 EOF가 생기지 않는다. 처리기는 유한한 poll 대기 후에도 monitor_next_event를 호출해 종료 상태를 확인해야 한다.
-- MONITOR_ERROR 수신이나 감시 종료는 Guardian의 MONITOR 오류로 변환한다. 감시 중단 후에도 인증 IPC는 계속 제공한다.
+- guardian_monitor_start는 Guardian의 fork 이후 자식에서 호출한다. 테스트에서는 단독 프로세스에서 호출한다.
+- guardian_monitor_event_fd의 FD는 빌려 쓰는 값이다. 직접 읽거나 닫지 않고 poll에 사용한다.
+- guardian_monitor_next_event는 1일 때만 출력이 유효하다. 0은 아직 없음, -1은 오류 또는 감시 종료이며 errno를 확인한다. 스레드가 종료돼도 파이프에 남은 이벤트를 먼저 반환한다.
+- 이벤트 수신과 guardian_monitor_stop은 하나의 소유 스레드에서 직렬로 수행한다.
+- guardian_monitor_stop은 종료 요청 → 깨우기 → join → FD 정리 순서다. 포인터가 NULL이면 이미 해제된 상태다. 오류 시 포인터가 남아 있으면 해제되지 않았으므로 유지해야 한다.
+- 스레드 종료만으로 파이프 FD에 EOF가 생기지 않는다. 처리기는 유한한 poll 대기 후에도 guardian_monitor_next_event를 호출해 종료 상태를 확인해야 한다.
+- GUARDIAN_MONITOR_ERROR 수신이나 감시 종료는 Guardian의 MONITOR 오류로 변환한다. 감시 중단 후에도 인증 IPC는 계속 제공한다.
 - 이벤트 종류는 내부 enum이다. IPC 전송 시 GuardianFileChange/GuardianErrorCode로 명시적으로 변환해야 한다.
 - 대상 폴더 바로 아래 항목만 감시한다. 하위 폴더 내부는 재귀 감시하지 않는다.
 - 이름 변경은 삭제·생성으로 전달한다. 읽기와 atime 변경은 감시하지 않는다. 이벤트 개수는 고정되지 않는다.
@@ -83,10 +83,11 @@ cc -std=c11 -Wall -Wextra -Wpedantic -Werror -O2 -DNDEBUG -pthread \
 build_dir=$(mktemp -d)
 cc -std=c11 -Wall -Wextra -Wpedantic -Werror -O2 -pthread \
    -Isrc/game -Isrc/guardian -Isrc/shell -Isrc/evidence -Isrc/filesystem -Isrc/timeline \
-   $(pkg-config --cflags ncursesw) tests/guardian/test_monitor_ipc.c \
+   $(pkg-config --cflags ncursesw 2>/dev/null) tests/guardian/test_monitor_ipc.c \
    src/game/game.c src/guardian/guardian.c src/guardian/monitor.c \
    src/shell/shell.c src/evidence/evidence.c src/filesystem/filesystem.c \
-   src/timeline/timeline.c $(pkg-config --libs ncursesw) -o "$build_dir/test_monitor_ipc"
+   src/timeline/timeline.c $(pkg-config --libs ncursesw 2>/dev/null || echo -lncursesw) \
+   -o "$build_dir/test_monitor_ipc"
 (cd "$build_dir" && timeout 20s ./test_monitor_ipc)
 ```
 
