@@ -73,3 +73,27 @@ cc -std=c11 -Wall -Wextra -Wpedantic -Werror -O2 -DNDEBUG -pthread \
 
 증거 0~3개 해제 판정, 중복 제출, 비증거 거부와 ID 일치, 양방향 메시지
 검증, EAGAIN, 자식 종료 후 수신 실패, 새 세션 초기화를 확인한다.
+
+# C4 감시 IPC 통합 테스트
+
+실제 Guardian 자식, 감시 모듈, 게임 감시 스레드와 Shell을 링크한다.
+저장소 루트에서 빌드하고 전용 임시 디렉터리에서 실행한다.
+
+```bash
+build_dir=$(mktemp -d)
+cc -std=c11 -Wall -Wextra -Wpedantic -Werror -O2 -pthread \
+   -Isrc/game -Isrc/guardian -Isrc/shell -Isrc/evidence -Isrc/filesystem -Isrc/timeline \
+   $(pkg-config --cflags ncursesw 2>/dev/null) tests/guardian/test_monitor_ipc.c \
+   src/game/game.c src/guardian/guardian.c src/guardian/monitor.c \
+   src/shell/shell.c src/evidence/evidence.c src/filesystem/filesystem.c \
+   src/timeline/timeline.c $(pkg-config --libs ncursesw 2>/dev/null || echo -lncursesw) \
+   -o "$build_dir/test_monitor_ipc"
+(cd "$build_dir" && timeout 20s ./test_monitor_ipc)
+```
+
+- 생성·수정·삭제를 게임 큐에서 확인한다.
+- 감시 디렉터리를 이동하거나 삭제한 뒤 MONITOR 오류와 인증 IPC 지속을 검사한다.
+- 400개 파일을 생성·수정·삭제하는 동안 등록 응답 ID와 해제 판정을 확인한다.
+  전송 버퍼가 바쁘면 Guardian에 응답 1개와 감시 메시지 1개를 각각 보관하고
+  응답을 먼저 전송한다. 게임 이벤트 큐의 표시 항목 드롭은 A4 규칙을 따른다.
+- 종료 뒤 자식이 회수되고 부모 FD 수가 초기값으로 복원되는지 검사한다.

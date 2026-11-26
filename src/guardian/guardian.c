@@ -22,7 +22,8 @@
 enum {
     GUARDIAN_START_TIMEOUT_MS = 2000,
     GUARDIAN_STOP_TIMEOUT_MS = 2000,
-    CHILD_WAIT_SLICE_MS = 10
+    CHILD_WAIT_SLICE_MS = 10,
+    MONITOR_STATUS_POLL_MS = 100
 };
 
 static int guardian_socket = -1;
@@ -261,27 +262,136 @@ static bool handle_request(const GuardianMessage *request, bool registered[],
     }
 }
 
-static int serve_requests(int fd)
+/* 1: 응답 준비, 0: 정상 종료, -1: 오류 응답을 보낸 뒤 종료. */
+static int prepare_reply(int fd, bool registered[], GuardianMessage *reply)
+{
+    GuardianMessage request;
+    int received = receive_child_command(fd, &request);
+    if (received == 0 || (received == 1 && valid_shutdown(&request))) {
+        return 0;
+    }
+
+    *reply = (GuardianMessage){0};
+    if (received == 1 && handle_request(&request, registered, reply)) {
+        return 1;
+    }
+
+    bool io_error = received == -1 && errno != EPROTO;
+    reply->type = MSG_ERROR;
+    reply->value = io_error ? GUARDIAN_ERR_IPC : GUARDIAN_ERR_INVALID_MESSAGE;
+    const char *description = io_error ? "Guardian IPC 수신 오류" : "잘못된 Guardian 요청";
+    memcpy(reply->data, description, strlen(description) + 1);
+    return -1;
+}
+
+static void prepare_monitor_error(GuardianMessage *packet, int error)
+{
+    *packet = (GuardianMessage){ .type = MSG_ERROR, .value = GUARDIAN_ERR_MONITOR };
+    snprintf(packet->data, sizeof packet->data, "파일 감시 오류 (errno=%d)", error);
+}
+
+/* 감시 오류를 큐에 넣고 이후에는 감시 파이프를 대기하지 않는다. */
+static bool read_monitor_event(GuardianMonitor *monitor, int *monitor_fd,
+                               GuardianMessage *packet)
+{
+    GuardianMonitorEvent event;
+    int received = guardian_monitor_next_event(monitor, &event);
+    if (received == 0) {
+        return false;
+    }
+
+    if (received == 1) {
+        int change;
+        switch (event.type) {
+        case GUARDIAN_MONITOR_CREATED: change = GUARDIAN_FILE_CREATED; break;
+        case GUARDIAN_MONITOR_MODIFIED: change = GUARDIAN_FILE_MODIFIED; break;
+        case GUARDIAN_MONITOR_DELETED: change = GUARDIAN_FILE_DELETED; break;
+        default: change = 0; break;
+        }
+        if (change != 0) {
+            *packet = (GuardianMessage){ .type = MSG_FILE_CHANGED, .value = change };
+            memcpy(packet->data, event.path, strlen(event.path) + 1);
+            return true;
+        }
+    }
+
+    int error = received < 0 ? errno :
+                event.type == GUARDIAN_MONITOR_ERROR ? event.error_code : EPROTO;
+    prepare_monitor_error(packet, error);
+    *monitor_fd = -1;
+    return true;
+}
+
+/* 1: 전송 완료, 0: POLLOUT에서 재시도, -1: 소켓 오류. */
+static int flush_packet(int fd, const GuardianMessage *packet)
+{
+    if (send_packet(fd, packet) == 0) {
+        return 1;
+    }
+    return (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) ? 0 : -1;
+}
+
+static int serve_requests(int fd, GuardianMonitor *monitor)
 {
     bool registered[EVIDENCE_REQUIRED_COUNT] = { false };
+    GuardianMessage reply, monitor_packet;
+    int reply_state = 0;
+    int monitor_fd = guardian_monitor_event_fd(monitor);
+    bool monitor_pending = monitor_fd < 0;
+    if (monitor_pending) {
+        prepare_monitor_error(&monitor_packet, errno);
+    }
+
     for (;;) {
-        GuardianMessage request;
-        int received = receive_child_command(fd, &request);
-        if (received == 0 || (received == 1 && valid_shutdown(&request))) {
+        /* 응답 송신이 막히면 SHUTDOWN 처리도 밀릴 수 있으며 부모의 2초 제한이 적용된다. */
+        struct pollfd fds[] = {
+            { .fd = fd, .events = POLLRDHUP |
+                                  (reply_state == 0 ? POLLIN : 0) |
+                                  (reply_state != 0 || monitor_pending ? POLLOUT : 0) },
+            { .fd = monitor_pending || reply_state != 0 ? -1 : monitor_fd,
+              .events = POLLIN }
+        };
+        /* 감시 스레드가 끝나도 파이프는 join까지 열린 상태다. */
+        int timeout = fds[1].fd >= 0 ? MONITOR_STATUS_POLL_MS : -1;
+        if (poll(fds, 2, timeout) < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (fds[0].revents & (POLLRDHUP | POLLHUP)) {
             return 0;
         }
-
-        GuardianMessage reply = {0};
-        bool valid = received == 1 && handle_request(&request, registered, &reply);
-        if (!valid) {
-            bool io_error = received == -1 && errno != EPROTO;
-            reply.type = MSG_ERROR;
-            reply.value = io_error ? GUARDIAN_ERR_IPC : GUARDIAN_ERR_INVALID_MESSAGE;
-            const char *description = io_error ? "Guardian IPC 수신 오류" : "잘못된 Guardian 요청";
-            memcpy(reply.data, description, strlen(description) + 1);
-        }
-        if (send_packet(fd, &reply) == -1 || !valid) {
+        if (fds[0].revents & (POLLERR | POLLNVAL)) {
             return -1;
+        }
+        if (reply_state == 0 && (fds[0].revents & POLLIN)) {
+            reply_state = prepare_reply(fd, registered, &reply);
+            if (reply_state == 0) {
+                return 0;
+            }
+        }
+        if (reply_state != 0) {
+            int sent = flush_packet(fd, &reply);
+            if (sent < 0 || (sent == 1 && reply_state < 0)) {
+                return -1;
+            }
+            if (sent == 0) {
+                continue;
+            }
+            reply_state = 0;
+        }
+
+        /* 한 번에 감시 패킷 하나를 보내고 다음 IPC 요청을 확인한다. */
+        if (!monitor_pending && monitor_fd >= 0) {
+            monitor_pending = read_monitor_event(monitor, &monitor_fd, &monitor_packet);
+        }
+        if (monitor_pending) {
+            int sent = flush_packet(fd, &monitor_packet);
+            if (sent < 0) {
+                return -1;
+            }
+            monitor_pending = sent == 0;
         }
     }
 }
@@ -320,7 +430,7 @@ static _Noreturn void run_child(int fd, int parent_fd)
         goto cleanup;
     }
 
-    status = serve_requests(fd) == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+    status = serve_requests(fd, monitor) == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 
 cleanup:
     if (guardian_monitor_stop(&monitor) == -1) {
