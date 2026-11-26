@@ -18,7 +18,8 @@ HEADERS := $(ROOT)/src/game/game.h $(ROOT)/src/shell/shell.h $(ROOT)/src/evidenc
            $(ROOT)/src/evidence/evidence_policy.h $(ROOT)/src/filesystem/filesystem.h $(ROOT)/src/guardian/guardian.h \
            $(ROOT)/src/guardian/monitor.h
 
-# A4: the Game Monitor Thread run directly, with C's C1 stub and with a scriptable double.
+# A4: the Game Monitor Thread run directly, with a send-fail double (the C1 stub's behavior)
+# and with a scriptable double. Neither links src/guardian/.
 MONITOR_COMMON := $(ROOT)/src/game/game.c $(ROOT)/src/evidence/evidence.c \
                   $(ROOT)/src/filesystem/filesystem.c shell_note_closed.c
 MONITOR_HEADERS := $(HEADERS) monitor_test_util.h
@@ -39,9 +40,9 @@ case01-guardian-lost: $(LOST_SOURCES) $(HEADERS) $(ROOT)/src/timeline/timeline.h
 	$(CC) $(CFLAGS) $(THREAD_FLAGS) $(INCLUDES) -I$(ROOT)/src/timeline $(NCURSES_CFLAGS) \
 	    -Wl,--wrap=evidence_init -o $@ $(LOST_SOURCES) $(NCURSES_LIBS)
 
-monitor-stub-test: monitor_stub_test.c $(MONITOR_COMMON) $(ROOT)/src/guardian/guardian.c $(ROOT)/src/guardian/monitor.c $(MONITOR_HEADERS)
+monitor-stub-test: monitor_stub_test.c guardian_send_fail.c $(MONITOR_COMMON) $(MONITOR_HEADERS)
 	$(CC) $(CFLAGS) $(THREAD_FLAGS) $(INCLUDES) $(NCURSES_CFLAGS) -o $@ \
-	    monitor_stub_test.c $(MONITOR_COMMON) $(ROOT)/src/guardian/guardian.c $(ROOT)/src/guardian/monitor.c $(NCURSES_LIBS)
+	    monitor_stub_test.c guardian_send_fail.c $(MONITOR_COMMON) $(NCURSES_LIBS)
 
 monitor-fake-test: monitor_fake_test.c guardian_fake.c guardian_fake.h $(MONITOR_COMMON) $(MONITOR_HEADERS)
 	$(CC) $(CFLAGS) $(THREAD_FLAGS) $(INCLUDES) $(NCURSES_CFLAGS) -o $@ \
