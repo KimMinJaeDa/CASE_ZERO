@@ -135,6 +135,13 @@ void game_guardian_apply_revocation(void);
  */
 int game_guardian_pop_event(GuardianEvent *event);
 
+/*
+ * Pop the oldest queued event whose type is `type` (GUARDIAN_EVENT_ERROR or
+ * GUARDIAN_EVENT_FILE_CHANGED), leaving the others in order. Lets HOME show
+ * ERROR before FILE_CHANGED (A-20). Returns 1 and writes *event, or 0.
+ */
+int game_guardian_pop_event_type(int type, GuardianEvent *event);
+
 /* Return the number of events dropped by queue overflow since the last call, and reset it. */
 unsigned long game_guardian_take_dropped(void);
 
