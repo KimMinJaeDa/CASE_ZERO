@@ -45,12 +45,23 @@ count() {
 # Processes running this build ($BIN), to find leftovers (the game and Guardian share it).
 bin_pids() { for exe in /proc/[0-9]*/exe; do [ "$(readlink "$exe" 2>/dev/null)" = "$BIN" ] && { d=${exe%/exe}; echo "${d#/proc/}"; }; done | sort; }
 
+# dim_hints DESCRIPTION N: exactly N "???" hint lines, each drawn dim (SGR 2).
+dim_hints() {
+    local all dim
+    all=$(screen | grep -c '???')
+    dim=$(tmux capture-pane -e -p -t "$SESSION" | grep '???' | grep -c $'\e\[2m')
+    if [ "$all" -eq "$2" ] && [ "$dim" -eq "$2" ]; then echo "ok   $1"; else fail "$1 ($all hint lines, $dim dim, expected $2)"; fi
+}
+FILE_NAMES="\\.log|\\.txt|Logs/|Documents/|Evidence/|Messenger/|audit|doorlock|guardian"
+
 start_game() {
     rm -f "$RC_FILE"
     BASELINE=$(bin_pids)
     tmux new-session -d -s "$SESSION" -x 100 -y 30 \
         "cd '$ROOT' && env LANG=C.UTF-8 TZ=UTC '$BIN'; echo \$? > '$RC_FILE'; sleep 5"
     sleep 0.8
+    # Leave the startup case briefing for HOME.
+    tmux send-keys -t "$SESSION" Enter; sleep 0.3
     PANE=$(tmux list-panes -t "$SESSION" -F '#{pane_pid}')
     GAME=$(pgrep -P "$PANE" -x case01)
     GUARDIAN=$(pgrep -P "$GAME")
@@ -83,6 +94,15 @@ type_keys " " 0.5
 # The A-11 event waits for the open message, then opens by itself (clock_notice_test.sh).
 expect "A-11 event after the fourth object" "작업실의 컴퓨터를 조사해야겠다"
 type_keys " " 0.5
+press Tab
+expect "notebook 0 / 3" "등록한 증거 \(0 / 3\)"
+expect "0/3: E-01 hint" "^ +\?\?\? — 누군가 보호된 영역에 접근하려 한 흔적이 있다 *$"
+expect "0/3: E-02 hint" "^ +\?\?\? — 사건 당일 누군가 고쳐 쓴 문서가 있다 *$"
+expect "0/3: E-03 hint" "^ +\?\?\? — 그날 밤 이 집을 드나든 기록이 있다 *$"
+dim_hints "0/3: three hints, all dim" 3
+reject "0/3: no IDs or titles yet" "E-0[123] "
+reject "0/3: no file names or paths" "$FILE_NAMES"
+press Tab
 type_keys "$TRASH_TO_COMPUTER" 4; type_keys "we" 0.6
 expect "E on the computer opens the Shell" "$PROMPT"
 
@@ -97,6 +117,21 @@ expect "Evidence listing denied before the unlock" "차단했습니다"
 shell_line "clear"
 shell_line "register Logs/.guardian.log" 0.8
 expect "E-01 committed" "증거 등록: E-01 .*\(1/3\)"
+shell_line "exit"
+expect "1/3: back in HOME" "컴퓨터에서 돌아왔습니다"
+type_keys " " 0.3
+press Tab
+expect "notebook 1 / 3" "등록한 증거 \(1 / 3\)"
+expect "1/3: E-01 shows its ID and title" "^ +E-01 +Guardian 접근 및 삭제 시도 로그 *$"
+reject "1/3: E-01 hint replaced" "\?\?\? — 누군가 보호된 영역에 접근하려 한 흔적이 있다"
+expect "1/3: E-02 hint" "^ +\?\?\? — 사건 당일 누군가 고쳐 쓴 문서가 있다 *$"
+expect "1/3: E-03 hint" "^ +\?\?\? — 그날 밤 이 집을 드나든 기록이 있다 *$"
+dim_hints "1/3: two hints, both dim" 2
+reject "1/3: no file names or paths" "$FILE_NAMES"
+press Tab
+type_keys "we" 0.6
+expect "1/3: Shell again" "$PROMPT"
+shell_line "clear"
 shell_line "register Documents/audit_draft.txt" 0.8
 expect "E-02 committed" "증거 등록: E-02 .*\(2/3\)"
 reject "no unlock at 2/3" "^ *해제 승인 *$"
@@ -109,6 +144,7 @@ type_keys " " 0.3
 press Tab
 expect "notebook: 3 / 3" "등록한 증거 \(3 / 3\)"
 count "notebook lists E-01, E-02, E-03" "^ +E-0[123] " 3
+dim_hints "3/3: no hints left" 0
 press Tab
 type_keys "we" 0.6
 expect "Shell again" "$PROMPT"

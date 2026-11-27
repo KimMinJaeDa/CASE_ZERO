@@ -58,6 +58,8 @@ start_game() {
     tmux new-session -d -s "$SESSION" -x 100 -y 30 \
         "cd '$ROOT' && env LANG=C.UTF-8 TZ=UTC CASE01_EVENTS_FILE='$EVENTS' $* '$bin'; echo \$? > '$RC_FILE'; sleep 5"
     sleep 0.8
+    # Leave the startup case briefing for HOME.
+    tmux send-keys -t "$SESSION" Enter; sleep 0.3
 }
 
 # Paths are for the map in development.md 4.5 (as in clock_notice_test.sh).
