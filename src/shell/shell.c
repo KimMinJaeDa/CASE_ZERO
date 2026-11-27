@@ -783,7 +783,7 @@ static void render_shell(const char *cwd, const History *history)
     mvhline(LINES - 3, 2, '-', COLS - 4);
     if (cwd[0]) mvprintw(LINES - 2, 3, "investigator@jy-pc:~/%s$ ", cwd);
     else mvaddstr(LINES - 2, 3, "investigator@jy-pc:~$ ");
-    mvaddstr(LINES - 1, 3, "help: commands   |   exit: return to house");
+    mvaddstr(LINES - 1, 3, "help: 도움말   |   exit: 집으로 돌아가기");
     refresh();
 }
 
@@ -1075,9 +1075,28 @@ static ShellAction execute_command(int root_fd, char *cwd, const char *input, Hi
 
     if (strcmp(command, "help") == 0) {
         if (!require_count(&args, 1, 1, "help", history)) return ACTION_CONTINUE;
-        history_add(history, "ls [-a] [DIR]  cd [DIR]  pwd  cat FILE  stat FILE");
-        history_add(history, "timeline  relate  " REGISTER_COMMAND " FILE");
-        history_add(history, "clear  help  exit  |  quote paths with 'single' or \"double\" quotes");
+        /* Korean descriptions, especially for the game's own commands (team decision, 2026-11-27). */
+        static const char *const HELP_LINES[] = {
+            "[기본 명령]",
+            "ls [-a] [DIR]    파일 목록 (-a: 숨김 파일 포함)",
+            "cd [DIR]         폴더 이동",
+            "pwd              현재 위치",
+            "cat FILE         파일 내용 보기",
+            "stat FILE        파일 정보 (수정 시각 등)",
+            "",
+            "[수사 도구]",
+            "timeline         파일을 수정 시각순으로 보기",
+            REGISTER_COMMAND " FILE    파일을 증거로 등록 (Guardian 인증)",
+            "relate           등록한 증거 사이의 관계 보기",
+            "",
+            "clear  help  exit",
+            "경로에 공백이 있으면 '작은따옴표'나 \"큰따옴표\"로 감싸세요.",
+        };
+        for (size_t i = 0; i < sizeof(HELP_LINES) / sizeof(HELP_LINES[0]); ++i) {
+            /* history_add() skips empty text, so a blank separator line is pushed directly. */
+            if (HELP_LINES[i][0] == '\0') history_push(history, "", 0);
+            else history_add(history, HELP_LINES[i]);
+        }
     } else if (strcmp(command, "pwd") == 0) {
         if (!require_count(&args, 1, 1, "pwd", history)) return ACTION_CONTINUE;
         history_printf(history, "/%s", cwd);
@@ -1149,8 +1168,8 @@ int shell_run(const char *case_directory, const ShellHooks *hooks)
 
     History history = {0};
     char cwd[PATH_CAP] = "";
-    history_add(&history, "Connected to the case computer.");
-    history_add(&history, "Try 'ls -a' to inspect hidden files.");
+    history_add(&history, "피해자의 컴퓨터에 접속했습니다.");
+    history_add(&history, "명령어가 궁금하면 help를 입력하세요. 숨김 파일은 ls -a로 볼 수 있습니다.");
 
     char input[INPUT_CAP];
     int exit_code = SHELL_EXIT_NORMAL;
