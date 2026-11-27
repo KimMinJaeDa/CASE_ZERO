@@ -1024,6 +1024,7 @@ While the player is in the Shell between hooks, the revocation takes effect at t
 ## 13. End-to-End Flow (story.md §8.1)
 
 ```text
+BRIEFING (case briefing, once at startup) ─(Enter)─▶ HOME
 HOME ─(E at computer)─▶ SHELL
 HOME ─(Tab)─▶ INVESTIGATION (investigation notebook, A-13) ─(Tab)─▶ HOME
 SHELL: investigate (ls/cd/cat/stat/timeline/relate); Evidence/ denied

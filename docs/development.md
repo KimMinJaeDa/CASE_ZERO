@@ -253,6 +253,7 @@ CASE_ZERO/
 
 | 상태 | 내용 | 나가기 |
 |---|---|---|
+| `BRIEFING` | 시작 시 한 번 표시하는 사건 브리핑(story.md §8.1 2단계). 게임 시간은 흐르지 않고 Guardian 이벤트는 폴링만 한다. | `Enter` → `HOME` |
 | `HOME` | 집 탐색, 근접 조사, 하단 메시지(조사 메시지 표시도 `HOME`에 속함), 메모 화면, 큐에 쌓인 Guardian 이벤트 표시 | 컴퓨터에서 `E` → `SHELL`, 단축키(미정) → `INVESTIGATION`, `q` → 종료 |
 | `INVESTIGATION` | 수사 노트(A-13): `EVIDENCE_REQUIRED`의 제목과 `evidence_is_registered()` 결과를 표시. Guardian 이벤트는 폴링만 한다. | 닫기(방법 미정) → `HOME` |
 | `SHELL` | `shell_run()` 실행 중 | `NORMAL` → `HOME`, `NOTE_CLOSED` → `ACCUSATION`, `QUIT` → 종료, `ERROR` → `HOME` |
