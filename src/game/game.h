@@ -120,6 +120,12 @@ int game_guardian_log(char lines[GUARDIAN_LOG_QUERY_MAX][GUARDIAN_MESSAGE_MAX],
 /* Return true once Guardian is UNAVAILABLE (10.4); terminal for the session. */
 bool game_guardian_unavailable(void);
 
+/*
+ * Return true once request_unlock received UNLOCK_RESULT(1) and turned
+ * Evidence access on (10.6, A-19). Main thread only; kept for the session.
+ */
+bool game_guardian_authorized(void);
+
 /* Main thread only: turn Evidence access off if Guardian is UNAVAILABLE (10.8). */
 void game_guardian_apply_revocation(void);
 

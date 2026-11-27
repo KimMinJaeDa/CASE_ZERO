@@ -26,7 +26,8 @@ MONITOR_HEADERS := $(HEADERS) monitor_test_util.h
 
 .PHONY: all clean test-monitor
 
-all: case01-note-closed case01-guardian-lost monitor-stub-test monitor-fake-test shutdown-join-test
+all: case01-note-closed case01-guardian-lost monitor-stub-test monitor-fake-test shutdown-join-test \
+     hook-test
 
 case01-note-closed: $(SOURCES) $(HEADERS)
 	$(CC) $(CFLAGS) $(THREAD_FLAGS) $(INCLUDES) $(NCURSES_CFLAGS) -o $@ $(SOURCES) $(NCURSES_LIBS)
@@ -55,10 +56,20 @@ shutdown-join-test: shutdown_join_test.c guardian_fake.c guardian_fake.h $(MONIT
 	$(CC) $(CFLAGS) $(THREAD_FLAGS) $(INCLUDES) $(NCURSES_CFLAGS) $(SHUTDOWN_WRAP) -o $@ \
 	    shutdown_join_test.c guardian_fake.c $(MONITOR_COMMON) $(NCURSES_LIBS)
 
-test-monitor: monitor-stub-test monitor-fake-test shutdown-join-test
+# A7: the game's ShellHooks against the scriptable double; the Shell double hands the hooks over.
+HOOK_COMMON := $(ROOT)/src/game/game.c $(ROOT)/src/evidence/evidence.c \
+               $(ROOT)/src/filesystem/filesystem.c shell_hooks_capture.c
+
+hook-test: hook_test.c guardian_fake.c guardian_fake.h $(HOOK_COMMON) $(MONITOR_HEADERS)
+	$(CC) $(CFLAGS) $(THREAD_FLAGS) $(INCLUDES) $(NCURSES_CFLAGS) -o $@ \
+	    hook_test.c guardian_fake.c $(HOOK_COMMON) $(NCURSES_LIBS)
+
+test-monitor: monitor-stub-test monitor-fake-test shutdown-join-test hook-test
 	./monitor-stub-test
 	./monitor-fake-test
 	./shutdown-join-test
+	./hook-test
 
 clean:
-	rm -f case01-note-closed case01-guardian-lost monitor-stub-test monitor-fake-test shutdown-join-test
+	rm -f case01-note-closed case01-guardian-lost monitor-stub-test monitor-fake-test shutdown-join-test \
+	      hook-test

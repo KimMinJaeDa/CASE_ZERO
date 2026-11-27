@@ -441,12 +441,11 @@ static bool state_implemented(enum GameState state)
 
 /*
  * A-10: game flags, kept for the whole session (interfaces.md 11.1 rule 4).
- * authorized: Guardian approved Evidence access. [Not connected] Set by A-19
- *             (guide.md A7) when request_unlock receives UNLOCK_RESULT(1).
+ * The authorization flag lives with the hooks in game.c, which set it inside
+ * request_unlock (A-19); read it with game_guardian_authorized().
  * note_closed: the Shell returned SHELL_EXIT_NOTE_CLOSED (interfaces.md 6.5).
  */
 static struct {
-    bool authorized;
     bool note_closed;
 } game_flags;
 
