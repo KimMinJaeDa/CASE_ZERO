@@ -45,6 +45,8 @@ start_game() {
     tmux new-session -d -s "$SESSION" -x 100 -y 30 \
         "cd '$ROOT' && env LANG=C.UTF-8 TZ=UTC '$BIN'; echo \$? > '$RC_FILE'; sleep 5"
     sleep 0.8
+    # Leave the startup case briefing for HOME.
+    tmux send-keys -t "$SESSION" Enter; sleep 0.3
     GAME=$(pgrep -P "$(tmux list-panes -t "$SESSION" -F '#{pane_pid}')" -x case01)
     GUARDIAN=$(pgrep -P "$GAME")
     if [ -n "$GAME" ] && [ -n "$GUARDIAN" ]; then echo "ok   game $GAME started Guardian $GUARDIAN"; else fail "game or Guardian not found"; fi

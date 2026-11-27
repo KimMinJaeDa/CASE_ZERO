@@ -42,6 +42,8 @@ start_game() {
     tmux new-session -d -s "$SESSION" -x 100 -y 30 \
         "cd '$ROOT' && env LANG=C.UTF-8 TZ=${GAME_TZ:-UTC} CASE01_LOST_FILE='$LOST' $* '$BIN'; echo \$? > '$RC_FILE'; sleep 5"
     sleep 0.8
+    # Leave the startup case briefing for HOME.
+    tmux send-keys -t "$SESSION" Enter; sleep 0.3
 }
 expect_rc() {
     for _ in $(seq 30); do [ -s "$RC_FILE" ] && break; sleep 0.1; done

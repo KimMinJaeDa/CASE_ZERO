@@ -24,6 +24,7 @@ enum GameState {
     STATE_ACCUSATION,         /* suspect selection (A-14), not implemented */
     STATE_ENDING_CLOSED,      /* CASE CLOSED (A-16), not implemented */
     STATE_ENDING_UNRESOLVED,  /* CASE UNRESOLVED (A-16), not implemented */
+    STATE_BRIEFING,           /* case briefing, shown once at startup before HOME */
     STATE_COUNT
 };
 enum Object {
@@ -560,7 +561,7 @@ static bool state_implemented(enum GameState state)
 {
     return state == STATE_HOME || state == STATE_INVESTIGATION || state == STATE_SHELL ||
            state == STATE_ACCUSATION || state == STATE_ENDING_CLOSED ||
-           state == STATE_ENDING_UNRESOLVED;
+           state == STATE_ENDING_UNRESOLVED || state == STATE_BRIEFING;
 }
 
 /*
@@ -649,6 +650,7 @@ static const char *state_name(enum GameState state)
         [STATE_HOME] = "HOME", [STATE_INVESTIGATION] = "INVESTIGATION",
         [STATE_SHELL] = "SHELL", [STATE_ACCUSATION] = "ACCUSATION",
         [STATE_ENDING_CLOSED] = "ENDING_CLOSED", [STATE_ENDING_UNRESOLVED] = "ENDING_UNRESOLVED",
+        [STATE_BRIEFING] = "BRIEFING",
     };
     return (unsigned)state < STATE_COUNT ? names[state] : "?";
 }
@@ -859,6 +861,100 @@ static enum GameState ending_handle_key(enum GameState state, int key, bool *qui
 }
 
 /*
+ * Case briefing (story.md 8.1 step 2), shown once at startup before HOME.
+ * The text is the approved wording. It has more lines than the minimum
+ * screen (SCREEN_MIN_ROWS), so blank lines are left out from the bottom up
+ * until it fits; text lines are never left out.
+ */
+static const wchar_t *const briefing_lines[] = {
+    L"========================================",
+    L"              CASE ZERO",
+    L"       DIGITAL FORENSICS UNIT",
+    L"========================================",
+    L"",
+    L"        CASE 01. 김재윤 사망 사건",
+    L"",
+    L"[ 사건 개요 ]",
+    L"발생일: 11월 13일 (금)",
+    L"부검 추정 사망 시각: 21:00 ~ 23:00",
+    L"수사 일시: 11월 14일 (토) 14:00",
+    L"",
+    L"프리랜서 보안 개발자 김재윤이 자택 작업실에서",
+    L"사망한 채 발견되었다.",
+    L"",
+    L"현장에는 켜진 채 남겨진 컴퓨터와 각종",
+    L"디지털 자료가 남아 있다.",
+    L"",
+    L"[ 주요 관계자 ]",
+    L"강민호 - 김재윤의 동업자",
+    L"최형우 - 김재윤의 오랜 친구",
+    L"김성윤 - 한결데이터 보안팀장, 의뢰인",
+    L"",
+    L"[ 수사 목표 ]",
+    L"당신은 본 사건에 파견된 디지털 포렌식 수사관이다.",
+    L"피해자의 컴퓨터에서 디지털 증거를 찾아 등록하고,",
+    L"이를 바탕으로 사건의 범인을 지목하라.",
+    L"",
+    L"----------------------------------------",
+    L"       [ ENTER ] 수사 시작",
+    L"========================================",
+};
+
+#define BRIEFING_LINE_COUNT ((int)COUNT_OF(briefing_lines))
+
+/* Display width of a wide string in terminal columns (a Korean character takes two). */
+static int text_columns(const wchar_t *text)
+{
+    int columns = 0;
+    for (size_t i = 0; text[i] != L'\0'; ++i) {
+        int width = wcwidth(text[i]);
+        columns += width > 0 ? width : 1;
+    }
+    return columns;
+}
+
+/*
+ * Same minimum size as the other game screens (screen_too_small()). The block
+ * keeps the text's own indentation and is centered as a whole.
+ */
+static void draw_briefing(void)
+{
+    if (screen_too_small()) return;
+    erase();
+
+    bool drawn[BRIEFING_LINE_COUNT];
+    int rows = BRIEFING_LINE_COUNT, width = 0;
+    for (int i = 0; i < BRIEFING_LINE_COUNT; ++i) {
+        drawn[i] = true;
+        int columns = text_columns(briefing_lines[i]);
+        if (columns > width) width = columns;
+    }
+    for (int i = BRIEFING_LINE_COUNT - 1; i >= 0 && rows > LINES; --i) {
+        if (briefing_lines[i][0] != L'\0') continue;
+        drawn[i] = false;
+        --rows;
+    }
+
+    int y = (LINES - rows) / 2;
+    int x = (COLS - width) / 2;
+    for (int i = 0; i < BRIEFING_LINE_COUNT; ++i)
+        if (drawn[i]) mvaddwstr(y++, x, briefing_lines[i]);
+    refresh();
+}
+
+/* BRIEFING: only Enter starts the investigation; Q and other keys are ignored. No time passes. */
+static enum GameState briefing_handle_key(int key)
+{
+    if (key == KEY_RESIZE || LINES < SCREEN_MIN_ROWS || COLS < SCREEN_MIN_COLS) {
+        draw_briefing();
+        return STATE_BRIEFING;
+    }
+    if (!is_enter_key(key)) return STATE_BRIEFING;
+    draw_house(status_message);
+    return STATE_HOME;
+}
+
+/*
  * State after shell_run() returns (interfaces.md 6.1, development.md 4.4):
  * SHELL_EXIT_NORMAL and SHELL_EXIT_ERROR -> HOME,
  * SHELL_EXIT_NOTE_CLOSED -> ACCUSATION, SHELL_EXIT_QUIT -> quit.
@@ -987,9 +1083,9 @@ int main(void)
     GameContext ctx = {0};
     if (game_init(&ctx) < 0) return EXIT_FAILURE;
 
-    enum GameState state = STATE_HOME;
+    enum GameState state = STATE_BRIEFING;
     bool quit = false;
-    draw_house(status_message);
+    draw_briefing();
 
     while (!quit && !game_quit_requested()) {
         enum GameState resolved = resolve_state(state);
@@ -1009,6 +1105,7 @@ int main(void)
         int key = getch();
         if (key == ERR) continue;
         switch (state) {
+        case STATE_BRIEFING: state = briefing_handle_key(key); break;
         case STATE_INVESTIGATION: state = notebook_handle_key(key); break;
         case STATE_ACCUSATION: state = accusation_handle_key(key); break;
         case STATE_ENDING_CLOSED:

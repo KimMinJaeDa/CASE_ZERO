@@ -42,6 +42,8 @@ start_game() {
     tmux new-session -d -s "$SESSION" -x 100 -y 30 \
         "cd '$ROOT' && LANG=C.UTF-8 '$BIN'; echo \$? > '$RC_FILE'"
     sleep 0.8
+    # Leave the startup case briefing for HOME.
+    tmux send-keys -t "$SESSION" Enter; sleep 0.3
 }
 
 game_rc() {
