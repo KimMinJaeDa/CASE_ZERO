@@ -94,6 +94,10 @@ expect "Right moves to 예" "\[예\]"
 press Enter
 expect "wrong suspect -> CASE UNRESOLVED" "CASE UNRESOLVED"
 reject "wrong ending does not name the culprit" "김성윤"
+expect "강민호 wrong: his question" "^ +그 시각, 강민호는 어디에 있었습니까\? *$"
+expect "강민호 wrong: the common hint under it" "^ +기록된 내용과 그 기록이 만들어진 시각이 서로 맞는지 확인해 보십시오\. *$"
+reject "강민호 wrong: not 최형우's question" "최형우가 이 집을 나간 뒤, 누가 들어왔습니까\?"
+expect "hints stay above the retry line" "Enter 다시 추리하기"
 type_keys "q"
 expect "q is ignored on the ending" "CASE UNRESOLVED"
 
@@ -105,6 +109,14 @@ press Enter
 press Right
 press Enter
 expect "최형우 -> CASE UNRESOLVED" "CASE UNRESOLVED"
+expect "최형우 wrong: his question" "^ +최형우가 이 집을 나간 뒤, 누가 들어왔습니까\? *$"
+expect "최형우 wrong: the common hint" "^ +기록된 내용과 그 기록이 만들어진 시각이 서로 맞는지 확인해 보십시오\. *$"
+reject "최형우 wrong: not 강민호's question" "그 시각, 강민호는 어디에 있었습니까\?"
+tmux resize-window -t "$SESSION" -x 80 -y 24; sleep 0.4
+expect "80x24 on CASE UNRESOLVED: size notice" "최소 100x30"
+reject "80x24: no cut-off hint" "확인해 보십시오|어디에 있었습니까|누가 들어왔습니까"
+tmux resize-window -t "$SESSION" -x 100 -y 30; sleep 0.4
+expect "CASE UNRESOLVED hints redrawn after resize" "^ +최형우가 이 집을 나간 뒤, 누가 들어왔습니까\? *$"
 press Enter
 
 tmux resize-window -t "$SESSION" -x 90 -y 25; sleep 0.4
@@ -122,6 +134,7 @@ press Right
 press Enter
 expect "김성윤 -> CASE CLOSED" "CASE CLOSED"
 expect "CASE CLOSED summary" "강민호 계정으로 컴퓨터에 로그인"
+reject "CASE CLOSED shows no wrong-ending hints" "기록된 내용과 그 기록이 만들어진 시각이 서로 맞는지 확인해 보십시오\.|그 시각, 강민호는 어디에 있었습니까\?|최형우가 이 집을 나간 뒤, 누가 들어왔습니까\?"
 press Enter
 rc=$(game_rc)
 [ "$rc" = "0" ] && echo "ok   Enter on CASE CLOSED exits with 0" \

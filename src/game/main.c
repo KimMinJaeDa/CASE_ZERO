@@ -8,6 +8,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <wchar.h>
 #include "evidence.h"
@@ -579,10 +580,27 @@ static bool is_notebook_key(int key)
     return key == '\t';
 }
 
+/* Hints for evidence not registered yet (first-play guidance). No file names or paths. */
+static const struct {
+    const char *id;
+    const wchar_t *hint;
+} evidence_hints[] = {
+    { "E-01", L"??? — 누군가 보호된 영역에 접근하려 한 흔적이 있다" },
+    { "E-02", L"??? — 사건 당일 누군가 고쳐 쓴 문서가 있다" },
+    { "E-03", L"??? — 그날 밤 이 집을 드나든 기록이 있다" },
+};
+
+static const wchar_t *evidence_hint(const char *id)
+{
+    for (size_t i = 0; i < COUNT_OF(evidence_hints); ++i)
+        if (strcmp(evidence_hints[i].id, id) == 0) return evidence_hints[i].hint;
+    return L"???";
+}
+
 /*
- * A-13: investigation notebook (INVESTIGATION state). It lists only the
- * evidence the local registry holds (evidence_is_registered() == 1), in
- * EVIDENCE_REQUIRED order, with the ID and title from evidence_policy.h.
+ * A-13: investigation notebook (INVESTIGATION state). It lists the evidence in
+ * EVIDENCE_REQUIRED order: the ID and title from evidence_policy.h for what
+ * the local registry holds (evidence_is_registered() == 1), a dim hint otherwise.
  */
 static void draw_notebook(void)
 {
@@ -605,7 +623,13 @@ static void draw_notebook(void)
             lookup_failed = true;
             continue;
         }
-        if (result == 0) continue;
+        if (result == 0) {
+            /* A dim hint instead of the ID and title. It never names a file or a path. */
+            attron(A_DIM);
+            mvaddwstr(row++, 4, evidence_hint(EVIDENCE_REQUIRED[i].id));
+            attroff(A_DIM);
+            continue;
+        }
         ++registered;
         mvprintw(row++, 4, "%-6s%s", EVIDENCE_REQUIRED[i].id, EVIDENCE_REQUIRED[i].title);
     }
@@ -709,13 +733,18 @@ typedef struct {
     const wchar_t *name;
     const wchar_t *name_object;  /* name with the object particle 을/를 */
     bool culprit;
+    const wchar_t *wrong_hint;   /* question on CASE UNRESOLVED when this suspect was chosen */
 } Suspect;
 
 static const Suspect suspects[] = {
-    { L"강민호", L"강민호를", false },
-    { L"김성윤", L"김성윤을", true },
-    { L"최형우", L"최형우를", false },
+    { L"강민호", L"강민호를", false, L"그 시각, 강민호는 어디에 있었습니까?" },
+    { L"김성윤", L"김성윤을", true, NULL },
+    { L"최형우", L"최형우를", false, L"최형우가 이 집을 나간 뒤, 누가 들어왔습니까?" },
 };
+
+/* Shown under the suspect's question on CASE UNRESOLVED. */
+static const wchar_t ending_unresolved_hint[] =
+    L"기록된 내용과 그 기록이 만들어진 시각이 서로 맞는지 확인해 보십시오.";
 
 #define SUSPECT_COUNT ((int)COUNT_OF(suspects))
 
@@ -792,6 +821,13 @@ static void draw_ending(enum GameState state)
     mvaddwstr(0, 3, L"CASE 01");
     mvaddwstr(2, 4, closed ? L"CASE CLOSED" : L"CASE UNRESOLVED");
     for (size_t i = 0; i < count; ++i) mvaddwstr(4 + (int)i, 4, lines[i]);
+    if (!closed) {
+        /* Hints above the retry line: the chosen suspect's question, then the common one. */
+        int row = 4 + (int)count + 1;
+        const wchar_t *question = suspects[accusation.cursor].wrong_hint;
+        if (question != NULL) mvaddwstr(row++, 4, question);
+        mvaddwstr(row, 4, ending_unresolved_hint);
+    }
     mvaddwstr(ROW_CONTROLS, 4, closed ? L"Enter 게임 종료" : L"Enter 다시 추리하기");
     refresh();
 }
