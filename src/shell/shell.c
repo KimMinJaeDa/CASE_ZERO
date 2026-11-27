@@ -783,7 +783,7 @@ static void render_shell(const char *cwd, const History *history)
     mvhline(LINES - 3, 2, '-', COLS - 4);
     if (cwd[0]) mvprintw(LINES - 2, 3, "investigator@jy-pc:~/%s$ ", cwd);
     else mvaddstr(LINES - 2, 3, "investigator@jy-pc:~$ ");
-    mvaddstr(LINES - 1, 3, "help: commands   |   exit: return to house");
+    mvaddstr(LINES - 1, 3, "help: 도움말   |   exit: 집으로 돌아가기");
     refresh();
 }
 
@@ -1168,8 +1168,8 @@ int shell_run(const char *case_directory, const ShellHooks *hooks)
 
     History history = {0};
     char cwd[PATH_CAP] = "";
-    history_add(&history, "Connected to the case computer.");
-    history_add(&history, "Try 'ls -a' to inspect hidden files.");
+    history_add(&history, "피해자의 컴퓨터에 접속했습니다.");
+    history_add(&history, "명령어가 궁금하면 help를 입력하세요. 숨김 파일은 ls -a로 볼 수 있습니다.");
 
     char input[INPUT_CAP];
     int exit_code = SHELL_EXIT_NORMAL;
