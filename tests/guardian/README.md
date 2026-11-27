@@ -97,3 +97,22 @@ cc -std=c11 -Wall -Wextra -Wpedantic -Werror -O2 -pthread \
   전송 버퍼가 바쁘면 Guardian에 응답 1개와 감시 메시지 1개를 각각 보관하고
   응답을 먼저 전송한다. 게임 이벤트 큐의 표시 항목 드롭은 A4 규칙을 따른다.
 - 종료 뒤 자식이 회수되고 부모 FD 수가 초기값으로 복원되는지 검사한다.
+
+# C5 Guardian 런타임 로그 단독 테스트
+
+저장소 루트에서 빌드한 뒤 전용 작업 디렉터리에서 실행한다. 디스크 쓰기
+오류는 이 테스트 실행 파일의 링크에서만 주입한다.
+
+```bash
+build_dir=$(mktemp -d)
+cc -std=c11 -Wall -Wextra -Wpedantic -Werror -O2 -DNDEBUG -pthread \
+   -Isrc/guardian -Isrc/evidence src/guardian/guardian.c \
+   src/guardian/monitor.c tests/guardian/test_log.c \
+   -Wl,--wrap=write -o "$build_dir/test_log"
+(cd "$build_dir" && timeout 15s ./test_log)
+```
+
+- KST 타임스탬프, 시작·종료·감시·등록·해제·오류 기록, 해제 실패 횟수를 검사한다.
+- 살아 있는 Guardian의 파일과 IPC 조회 결과를 비교하고, 최대 64개와 `LOG_END` 개수를 확인한다.
+- 이전 실행의 로그도 이어서 조회한다. 재시작 후 이전 STOP과 새 START의 순서 및 해제 실패 횟수 초기화를 확인한다.
+- 실행 중 쓰기 오류는 비치명적이다. 같은 장애가 이어지는 동안 한 번 알리고, 쓰기 회복 후 재발하면 다시 알린다.
