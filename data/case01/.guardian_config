@@ -3,4 +3,5 @@
 
 protected = Evidence/
 mode      = lock
+watch     = Documents/audit_draft.txt
 log       = Logs/.guardian.log
