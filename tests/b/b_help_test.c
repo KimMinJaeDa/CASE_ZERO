@@ -25,7 +25,7 @@ static const char *const EXPECTED[] = {
     "[수사 도구]",
     "timeline         파일을 수정 시각순으로 보기",
     "register FILE    파일을 증거로 등록 (Guardian 인증)",
-    "relate           등록한 증거 사이의 관계 보기",
+    "relate           등록한 증거 사이의 연결 고리 보기 (증거 2개 이상)",
     "",
     "clear  help  exit",
     "경로에 공백이 있으면 '작은따옴표'나 \"큰따옴표\"로 감싸세요.",
