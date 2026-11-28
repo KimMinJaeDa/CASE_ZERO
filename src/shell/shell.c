@@ -1203,7 +1203,11 @@ int shell_run(const char *case_directory, const ShellHooks *hooks)
             exit_code = SHELL_EXIT_QUIT;
             break;
         }
-        if (result == ERR) continue;
+        /*
+         * A resize ends getnstr() with KEY_RESIZE, not Enter. Do not run what was typed
+         * so far (or echo an empty prompt line); redraw and read the line again.
+         */
+        if (result == ERR || result == KEY_RESIZE) continue;
         ShellAction action = execute_command(shell_root, cwd, input, &history, hooks);
         if (action == ACTION_EXIT) break;
         if (action == ACTION_NOTE_CLOSED) {
