@@ -901,12 +901,13 @@ static ShellAction register_evidence(int root_fd, const char *cwd, const char *r
         add_hook_message(history, message);
         if (quit_now(hooks)) return ACTION_QUIT;
         if (result == SHELL_HOOK_REFUSED) {
+            /* interfaces.md 6.3 / 9.2 1a: the verdict line, then exactly this line. */
+            history_add(history, WRONG_EVIDENCE_MESSAGE);
             /* The company access record is not evidence, but its mtime is the key clue. */
             char normalized[PATH_CAP];
             if (normalize_path(cwd, requested, normalized, sizeof(normalized)) &&
                 strcmp(normalized, ACCESS_RECORD_PATH) == 0)
                 history_add(history, ACCESS_RECORD_HINT);
-            history_add(history, WRONG_EVIDENCE_MESSAGE);
         }
         return ACTION_CONTINUE;
     }
