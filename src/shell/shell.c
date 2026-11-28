@@ -51,6 +51,7 @@ typedef struct {
 #define ACCESS_RECORD_PATH "Documents/hangyeol_access_record.txt"
 #define ACCESS_RECORD_HINT "Guardian: 이 파일의 수정 시각을 확인해 보십시오."
 #define RESIZE_CANCEL_MESSAGE "입력이 취소되었습니다."
+#define UNLOCK_APPROVED_MESSAGE "Guardian: 침입 경위가 확인되었습니다. Evidence 봉인을 해제합니다."
 /* Consecutive non-resize ERR results from getnstr() before shell_run() gives up. */
 #define INPUT_ERROR_LIMIT 100
 
@@ -944,9 +945,12 @@ static ShellAction register_evidence(int root_fd, const char *cwd, const char *r
         char message[SHELL_HOOK_MESSAGE_MAX];
         message[0] = '\0';
         show_status(cwd, history, "Guardian에 Evidence 해제를 요청하는 중...");
-        hooks->request_unlock(hooks->context, message, sizeof(message));
+        int unlock = hooks->request_unlock(hooks->context, message, sizeof(message));
         add_hook_message(history, message);
         if (quit_now(hooks)) return ACTION_QUIT;
+        /* 6.4 rule 6 / 6.6: B's own text comes after the request_unlock message. */
+        if (unlock == SHELL_HOOK_ACCEPTED && evidence_access_enabled)
+            history_add(history, UNLOCK_APPROVED_MESSAGE);
     }
     return ACTION_CONTINUE;
 }
