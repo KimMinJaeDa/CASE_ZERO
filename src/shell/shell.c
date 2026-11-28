@@ -48,6 +48,33 @@ typedef struct {
 #define EVIDENCE_DIR "Evidence"
 #define FINAL_NOTE_PATH "Evidence/account_handover_note.txt"
 #define WRONG_EVIDENCE_MESSAGE "다른 증거를 등록해 주세요."
+#define ACCESS_RECORD_PATH "Documents/hangyeol_access_record.txt"
+#define ACCESS_RECORD_HINT "Guardian: 이 파일의 수정 시각을 확인해 보십시오."
+#define RESIZE_CANCEL_MESSAGE "입력이 취소되었습니다."
+/* Consecutive non-resize ERR results from getnstr() before shell_run() gives up. */
+#define INPUT_ERROR_LIMIT 100
+
+/* Shown once when shell_run() starts. "" is a blank line. */
+static const char *const SHELL_INTRO_LINES[] = {
+    "[ 조사 시스템 안내 ]",
+    "",
+    "피해자의 컴퓨터에 접속했습니다.",
+    "저장된 파일을 살펴보며 사건의 단서를 찾으십시오.",
+    "파일의 내용뿐 아니라, 언제 수정되었는지도 단서가 됩니다.",
+    "숨김 파일은 ls -a로 볼 수 있습니다.",
+    "",
+    "중요한 파일을 찾았다면 증거로 등록하십시오.",
+    "  " REGISTER_COMMAND " 파일경로",
+    "등록한 파일은 Guardian이 증거 여부를 판정하며,",
+    "결과는 수사 노트에서 확인할 수 있습니다.",
+    "",
+    "증거를 두 개 이상 등록하면 relate로",
+    "증거 사이의 연결 고리를 볼 수 있습니다.",
+    "",
+    "충분한 증거를 확보하면",
+    "보호된 Evidence 영역이 열립니다.",
+    "사용할 수 있는 명령어는 help로 확인하십시오.",
+};
 
 /* Which case file proves which required evidence ID (B internal, B-21). */
 typedef struct {
@@ -873,7 +900,14 @@ static ShellAction register_evidence(int root_fd, const char *cwd, const char *r
                                             sizeof(message));
         add_hook_message(history, message);
         if (quit_now(hooks)) return ACTION_QUIT;
-        if (result == SHELL_HOOK_REFUSED) history_add(history, WRONG_EVIDENCE_MESSAGE);
+        if (result == SHELL_HOOK_REFUSED) {
+            /* The company access record is not evidence, but its mtime is the key clue. */
+            char normalized[PATH_CAP];
+            if (normalize_path(cwd, requested, normalized, sizeof(normalized)) &&
+                strcmp(normalized, ACCESS_RECORD_PATH) == 0)
+                history_add(history, ACCESS_RECORD_HINT);
+            history_add(history, WRONG_EVIDENCE_MESSAGE);
+        }
         return ACTION_CONTINUE;
     }
     if (evidence_is_registered(id) == 1) {
@@ -1087,7 +1121,7 @@ static ShellAction execute_command(int root_fd, char *cwd, const char *input, Hi
             "[수사 도구]",
             "timeline         파일을 수정 시각순으로 보기",
             REGISTER_COMMAND " FILE    파일을 증거로 등록 (Guardian 인증)",
-            "relate           등록한 증거 사이의 관계 보기",
+            "relate           등록한 증거 사이의 연결 고리 보기 (증거 2개 이상)",
             "",
             "clear  help  exit",
             "경로에 공백이 있으면 '작은따옴표'나 \"큰따옴표\"로 감싸세요.",
@@ -1168,11 +1202,18 @@ int shell_run(const char *case_directory, const ShellHooks *hooks)
 
     History history = {0};
     char cwd[PATH_CAP] = "";
-    history_add(&history, "피해자의 컴퓨터에 접속했습니다.");
-    history_add(&history, "명령어가 궁금하면 help를 입력하세요. 숨김 파일은 ls -a로 볼 수 있습니다.");
+    /*
+     * Start-up guide. 18 rows, so it fits the 80x24 history area (LINES - 6) without
+     * scrolling. history_add() skips empty text, so blank lines are pushed directly.
+     */
+    for (size_t i = 0; i < sizeof(SHELL_INTRO_LINES) / sizeof(SHELL_INTRO_LINES[0]); ++i) {
+        if (SHELL_INTRO_LINES[i][0] == '\0') history_push(&history, "", 0);
+        else history_add(&history, SHELL_INTRO_LINES[i]);
+    }
 
     char input[INPUT_CAP];
     int exit_code = SHELL_EXIT_NORMAL;
+    int input_errors = 0;  /* consecutive ERR from getnstr(), not counting KEY_RESIZE */
     for (;;) {
         /* Access was revoked while inside Evidence/: move to the case root (6.2 rule 5). */
         if (!evidence_access_enabled && path_is_evidence(cwd)) {
@@ -1206,8 +1247,25 @@ int shell_run(const char *case_directory, const ShellHooks *hooks)
         /*
          * A resize ends getnstr() with KEY_RESIZE, not Enter. Do not run what was typed
          * so far (or echo an empty prompt line); redraw and read the line again.
+         * If something had been typed, say that it was dropped.
          */
-        if (result == ERR || result == KEY_RESIZE) continue;
+        if (result == KEY_RESIZE) {
+            input_errors = 0;
+            if (input[0] != '\0') history_add(&history, RESIZE_CANCEL_MESSAGE);
+            continue;
+        }
+        /*
+         * A signal can interrupt one read, but a closed terminal or pty makes every read
+         * fail at once. Stop instead of spinning on ERR forever.
+         */
+        if (result == ERR) {
+            if (++input_errors >= INPUT_ERROR_LIMIT) {
+                exit_code = SHELL_EXIT_ERROR;
+                break;
+            }
+            continue;
+        }
+        input_errors = 0;
         ShellAction action = execute_command(shell_root, cwd, input, &history, hooks);
         if (action == ACTION_EXIT) break;
         if (action == ACTION_NOTE_CLOSED) {
