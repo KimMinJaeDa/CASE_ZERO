@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# guide.md A7 test (A-19): registration, automatic unlock, and reply timeout
+# A-19 test: registration, automatic unlock, and reply timeout
 # with the real game build (real Shell, real Guardian Process) in a 100x30
 # tmux session. interfaces.md 14.2 registration, unlock, and timeout items.
 # Needs bash, tmux, pgrep, and a UTF-8 locale. Usage from anywhere: tests/a/auth_flow_test.sh

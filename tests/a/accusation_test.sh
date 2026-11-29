@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# guide.md A3 test: ACCUSATION -> wrong -> retry -> wrong -> retry -> correct -> exit.
+# A-14~A-16 test: ACCUSATION -> wrong -> retry -> wrong -> retry -> correct -> exit.
 # Runs the game built with the NOTE_CLOSED Shell double (tests/a/Makefile) in a
 # 100x30 tmux session. Needs bash, tmux, and a UTF-8 locale.
 # Usage from anywhere: tests/a/accusation_test.sh

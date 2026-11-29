@@ -27,7 +27,7 @@
 | 3.0 r3 (T1) | 2026-11-19 | Adopted by the user as the official development baseline for A, B, and C. No separate team approval step. |
 | 3.0 r3 (T2) | 2026-11-19 | Amendment: A keeps A-22–A-26 (game-side monitor thread). See 0.5. |
 | 3.0 r3 (final thread structure) | 2026-11-19 | User confirmed the two-thread structure (A Game Monitor Thread + C Guardian Monitor Thread) and A-23 = `guardian_poll_event()` loop. Added single-receiver rules (7.7), non-blocking game-side sends (7.5), condvar broadcast and request-slot states (10.7), and an overflow rule for non-fatal errors (10.5). No header, prototype, or IPC change. |
-| 3.0 r4 (A0) | 2026-11-23 | `docs/guide.md` §7 decisions: non-evidence files are submitted as `EVIDENCE_ID_NONE` and judged "증거로 인정되지 않음" by Guardian (2.1, 3.6, 6.3, 7.3, 9.2, 10.6, 11.2); `timeline` and `relate` commands (6.1); section 15 items 1–5 and 7 closed. One header line added (2.1); no prototype or IPC message change. |
+| 3.0 r4 (A0) | 2026-11-23 | Team decisions of 2026-11-23: non-evidence files are submitted as `EVIDENCE_ID_NONE` and judged "증거로 인정되지 않음" by Guardian (2.1, 3.6, 6.3, 7.3, 9.2, 10.6, 11.2); `timeline` and `relate` commands (6.1); section 15 items 1–5 and 7 closed. One header line added (2.1); no prototype or IPC message change. |
 
 ### 0.1 Changes from v2.0 to v3.0
 
@@ -1083,7 +1083,7 @@ The accusation, verdict, endings, and retry are A-internal and use no other modu
 
 ## 15. Open Items
 
-Items 1–5 and 7 were closed in r4 by the decisions in `docs/guide.md` §7 (2026-11-23).
+Items 1–5 and 7 were closed in r4 by the team decisions of 2026-11-23. Item 6 was closed in the final cleanup (2026-11-29).
 
 | # | Item | Status |
 |---|---|---|
@@ -1092,21 +1092,12 @@ Items 1–5 and 7 were closed in r4 by the decisions in `docs/guide.md` §7 (202
 | 3 | Wrong-file message presentation | **Decided:** Guardian judges `EVIDENCE_ID_NONE` as `증거로 인정되지 않음`; the Shell prints the result as one line, then `다른 증거를 등록해 주세요.` (6.3, 9.2) |
 | 4 | Whether `stat` shows `atime` / `ctime` (5.4) | **Decided:** `mtime` only (5.4) |
 | 5 | The `HOME` shortcut key that opens the A-13 investigation notebook (`INVESTIGATION` state), and how that screen is closed | **Decided:** `Tab` opens it from `HOME`, and `Tab` closes it (1.4) |
-| 6 | The development and demonstration access method for the runtime Guardian log (C-32). Chosen at implementation; it must not become a player-facing feature. | **Open** (A) |
+| 6 | The development and demonstration access method for the runtime Guardian log (C-32). It must not become a player-facing feature. | **Decided:** read the runtime log file `logs/guardian.log` (4.7) outside the game; `guardian_request_log()` stays a development path with no player key |
 | 7 | `GUARDIAN_STOP_TIMEOUT_MS`, runtime log path, and log format | **Decided:** 2000 ms, then `SIGKILL` (3.7); `logs/guardian.log` (4.7); one text line `[시각] 종류 내용` per entry (7.6) |
 
 ---
 
-## 16. AI Agent Instructions
-
-1. Read `docs/story.md`, `docs/development.md`, and this document before changing code.
-2. Inspect the repository and current sources first.
-3. Respect ownership. Do not implement or modify other modules' internals or headers.
-4. Do not change any definition in section 2 without agreement.
-5. Do not treat an open item (section 15) as decided.
-6. Build and test. Report modified files, results, untested parts, and remaining issues.
-
-## 17. References
+## 16. References
 
 - `docs/story.md`: story and gameplay (authoritative for those)
 - `docs/development.md`: work items, order, tests

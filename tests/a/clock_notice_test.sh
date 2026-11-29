@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# guide.md A6 test: in-game clock (A-05), wardrobe memo, and the Guardian
+# A-05, A-12 test: in-game clock (A-05), wardrobe memo, and the Guardian
 # UNAVAILABLE notice in HOME (A-12). Runs the game with the real Shell and the
 # Guardian double guardian_lost.c in a 100x30 tmux session.
 # Needs bash, tmux, and a UTF-8 locale. Usage from anywhere: tests/a/clock_notice_test.sh

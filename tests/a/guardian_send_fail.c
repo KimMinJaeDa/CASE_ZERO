@@ -1,5 +1,5 @@
 /*
- * Guardian double for monitor-stub-test (guide.md A4). It keeps the behavior
+ * Guardian double for monitor-stub-test (A-22~A-26). It keeps the behavior
  * of C's C1 stub, which C3 replaces in src/guardian/guardian.c, so the A4
  * checks do not depend on how far C's implementation has come:
  * - guardian_submit_evidence / guardian_request_unlock / guardian_request_log return -1.
