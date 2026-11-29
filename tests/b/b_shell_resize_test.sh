@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# B regression test: resizing the terminal while the Shell waits for a line (guide.md 8, B9).
+# B regression test: resizing the terminal while the Shell waits for a line.
 # A resize ends getnstr() with KEY_RESIZE. It used to be handled like Enter, so it
 #   - left an empty "~$" line in the history, and
 #   - ran a half-typed command without Enter (even `register`, which goes to Guardian).

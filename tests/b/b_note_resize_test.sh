@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# B regression test: the final note viewer survives small terminals (guide.md 8, B9).
+# B regression test: the final note viewer survives small terminals.
 # Runs the real Shell with stub hooks (tests/b/b_shell_stub_hooks.c) in tmux, opens the
 # note, and checks that
 #   - below 80x20 the viewer shows a resize notice instead of overlapping text,

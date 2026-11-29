@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# guide.md A8 test (A-20): Guardian events shown in HOME (interfaces.md 10.5, 11.2).
+# A-20 test: Guardian events shown in HOME (interfaces.md 10.5, 11.2).
 # Part 1 runs the real game build (real Shell, real Guardian with C4 file
 # monitoring) and changes data/case01/Evidence from outside. Part 2 runs the
 # Guardian double guardian_lost.c, which injects ERROR and FILE_CHANGED events.

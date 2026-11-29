@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# guide.md A9 test: one whole game with the real game build (real Shell, real
+# Full flow test: one whole game with the real game build (real Shell, real
 # Guardian Process, no test double) in a 100x30 tmux session.
 # HOME -> Shell -> E-01..E-03 -> automatic unlock -> final note -> NOTE_CLOSED
 # -> ACCUSATION -> wrong -> retry -> correct -> exit 0 -> Guardian reaped.

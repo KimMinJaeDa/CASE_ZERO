@@ -1,5 +1,5 @@
 /*
- * Test double for B's Shell (guide.md A3, development.md 6A.3).
+ * Test double for B's Shell (A-14~A-16, development.md 6A.3).
  * shell_run() returns SHELL_EXIT_NOTE_CLOSED at once, as if the player had
  * opened and closed the final note. Built only by tests/a/Makefile; it is
  * never linked into the game build.

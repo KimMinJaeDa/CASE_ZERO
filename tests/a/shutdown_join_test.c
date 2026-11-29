@@ -1,5 +1,5 @@
 /*
- * guide.md A5: game_shutdown() must not call guardian_stop() while the Game
+ * A-18, A-21: game_shutdown() must not call guardian_stop() while the Game
  * Monitor Thread may still be running (interfaces.md 12.2 steps 2-3, 7.7).
  * pthread_join() and pthread_sigmask() failures are injected with --wrap.
  * game_init() is not called: it needs a terminal and the case data. Each case

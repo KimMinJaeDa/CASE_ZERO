@@ -1,5 +1,5 @@
 /*
- * guide.md A4: run the Game Monitor Thread against guardian_send_fail.c, a
+ * A-22~A-26: run the Game Monitor Thread against guardian_send_fail.c, a
  * double with the behavior of C's C1 stub (C3 replaces the stub itself).
  * Its guardian_submit_evidence()/request_unlock()/request_log() return -1,
  * which must make Guardian UNAVAILABLE; the stop flag must end the loop and

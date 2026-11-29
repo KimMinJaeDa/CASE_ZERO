@@ -1,5 +1,5 @@
 # Compiled binaries
-case01
+/case01
 *.o
 *.out
 

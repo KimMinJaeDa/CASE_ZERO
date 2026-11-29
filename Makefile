@@ -23,3 +23,4 @@ case01: $(SOURCES) $(HEADERS)
 
 clean:
 	rm -f case01
+	rm -rf logs

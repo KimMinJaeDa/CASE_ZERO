@@ -1,5 +1,5 @@
 /*
- * Guardian double for the A6 test (guide.md A6): the game runs normally until
+ * Guardian double for the A-05, A-12 test (clock_notice_test.sh): the game runs normally until
  * the file named by CASE01_LOST_FILE exists, and then guardian_poll_event()
  * returns -1, as if the Guardian Process had exited (interfaces.md 3.5).
  * With CASE01_ACCESS=1, Evidence access starts enabled (--wrap=evidence_init),
