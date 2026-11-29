@@ -202,7 +202,7 @@ static void open_inspect_message(const wchar_t *line1, const wchar_t *line2)
 }
 
 /*
- * A-05: in-game clock (story.md 7.6, guide.md 7장). Each E interaction with an
+ * A-05: in-game clock (story.md 4.3, 7.6). Each E interaction with an
  * object takes CLOCK_STEP_MINUTES; movement, Shell commands and the notebook
  * take none. It is display only: nothing is triggered by it and nothing expires
  * (story.md 4.3).
@@ -387,7 +387,7 @@ static bool open_dropped_summary(void)
  * HOME only, when no message is open: open the next pending message and
  * return true, or return false when nothing is pending. Order: the Guardian
  * notice (A-12, stands for a fatal ERROR), non-fatal Guardian ERROR, the
- * A-11 event, FILE_CHANGED, then the dropped-events summary (guide.md A8).
+ * A-11 event, FILE_CHANGED, then the dropped-events summary (A-20).
  */
 static bool open_next_home_message(void)
 {
@@ -790,7 +790,7 @@ static void draw_accusation(void)
     refresh();
 }
 
-/* A-16: endings. The text is A's (guide.md 7장); facts follow story.md 2.4, 4.2 and 5. */
+/* A-16: endings. The text is A's; facts follow story.md 2.4, 4.2 and 5. */
 static const wchar_t *const ending_closed_lines[] = {
     L"김성윤은 한결데이터의 고객 정보 12만 건 유출을 숨긴 보안팀장이었다.",
     L"김재윤이 그 사실을 보고서에 기록하자, 그는 내용을 빼라고 압박했다.",
