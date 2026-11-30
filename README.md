@@ -47,15 +47,9 @@ CASE ZERO는 시스템프로그래밍 과목 팀 프로젝트로 만든 **Linux 
   <img src="docs/demo_preview.gif" width="850" alt="CASE ZERO 데모 GIF">
 </p>
 <p align="center">
-  <b>Briefing → House → Shell → Guardian → Evidence → Accusation</b><br/>
-  사건 브리핑, 집 탐색, Shell 조사, 증거 등록과 Evidence 해제, 범인 지목까지의 전체 흐름
+  <b>Briefing → House → Shell → Guardian</b><br/>
+  사건 브리핑, 집 탐색, Shell 조사, inotify 감시 알림, Guardian 자식 프로세스와 강제 종료 시험
 </p>
-
-<!-- TODO: docs/demo_preview.gif 첨부
-     내용: 100x30 터미널에서 30~60초 분량.
-     브리핑(Enter) → 집 이동·물건 조사(E) → 작업실 컴퓨터 진입 → ls -a, cat, stat, timeline →
-     register로 증거 등록(Guardian 확인 중... → 승인) → Evidence 해제 메시지 →
-     메모 뷰어 열기·닫기 → 범인 선택 화면까지. 엔딩 화면(정답 결말)은 넣지 않는다. -->
 
 ---
 
@@ -197,11 +191,6 @@ sequenceDiagram
 
 <p align="center"><img src="docs/house.png" width="850" alt="집 탐색 화면"></p>
 
-<!-- TODO: docs/house.png 첨부
-     내용: 100x30 터미널의 HOME 화면. 집 전체 맵(주방·침실·작업실·거실·현관)과 플레이어 @,
-     하단 조작 안내 줄과 조사 메시지 한 개(스토리와 무관한 물건, 예: 냉장고)가 보이도록.
-     수사 노트는 증거가 등록되지 않은 상태(??? 자리)로 별도 캡처해도 좋다. -->
-
 | 기능 | 설명 |
 | --- | --- |
 | 사건 브리핑 | 시작 화면에서 사건 개요와 수사 목표를 보여 주며, 이 동안 게임 시간은 흐르지 않습니다. |
@@ -219,11 +208,6 @@ sequenceDiagram
 
 <p align="center"><img src="docs/shell.png" width="850" alt="Shell 화면"></p>
 
-<!-- TODO: docs/shell.png 첨부
-     내용: Shell 첫 화면의 조사 시스템 안내, 그 아래 help 출력과 stat 한 번,
-     timeline 출력 일부가 보이도록. 증거로 인정되는 파일 이름이 드러나지 않게
-     stat/timeline 대상은 일반 문서(예: Documents/todo.txt)로 하고, timeline은 위쪽 일부만. -->
-
 | 기능 | 설명 |
 | --- | --- |
 | 명령 처리 | `ls [-a]`, `cd`, `pwd`, `cat`, `stat`, `timeline`, `register`, `relate`, `help`, `clear`, `exit`. 작은따옴표·큰따옴표 경로를 지원합니다. |
@@ -239,15 +223,7 @@ sequenceDiagram
 
 ### 🛡️ Guardian — `src/guardian/`
 
-<p align="center"><img src="docs/guardian.png" width="850" alt="Guardian 인증 화면"></p>
-
-<!-- TODO: docs/guardian.png 첨부
-     내용: 두 장을 나란히 또는 위아래로.
-     ① Shell에서 증거가 아닌 파일을 register 했을 때 "Guardian 확인 중..." →
-        "증거로 인정되지 않음" → "다른 증거를 등록해 주세요." 가 나온 화면.
-     ② 다른 터미널에서 ps -o pid,ppid,stat,cmd 또는 pstree -p 로 case01 아래
-        Guardian 자식 프로세스가 하나 보이는 화면(프로세스 구조 증명용).
-     해제 승인 화면은 증거 파일 이름이 보이므로 넣지 않는다. -->
+<p align="center"><img src="docs/guardian.png" width="850" alt="Guardian 파일 감시 알림과 프로세스 구조"></p>
 
 | 기능 | 설명 |
 | --- | --- |
