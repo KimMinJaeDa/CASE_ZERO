@@ -435,8 +435,9 @@ tests/b/b_note_resize_test.sh
 * [ ] 최종 메모 열기 → 닫기 → 범인 선택 화면
 * [ ] 오답 → CASE UNRESOLVED → `다시 추리하기`
 * [ ] 정답 → CASE CLOSED → 종료
-* [ ] 실행 중 다른 터미널에서 프로세스 구조 확인 (`pstree -p`: 게임 + Guardian 자식, 스레드 2개)
+* [ ] 실행 중 다른 터미널에서 프로세스 구조 확인 (`pstree -p`: 게임 + Guardian 자식, 프로세스당 스레드 2개)
 * [ ] 실행 중 `data/case01/Evidence/`에 파일 생성 → 집 화면에 감시 알림
+* [ ] 시연용으로 만든 파일 삭제 (`Evidence/`는 사건 데이터 폴더)
 * [ ] `Ctrl+C` 종료 후 남은 Guardian 프로세스 없음, `logs/guardian.log` 확인
 
 <!-- 위 체크리스트는 시연 순서다. 증거 파일 이름·범인 이름은 시연 대본(저장소 밖)에만 둔다. -->
