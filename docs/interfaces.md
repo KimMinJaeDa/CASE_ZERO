@@ -592,6 +592,10 @@ Rules:
    - `find [DIR] [-name PATTERN]`: entries below DIR (default: the current directory), matched with `fnmatch()` when `-name` is given, sorted, and shown as paths from the case root (a directory ends in `/`). Symbolic links are listed but never followed. At most 16 directory levels, 4096 results, and 16384 visited entries.
    - `head [-n N] FILE`, `tail [-n N] FILE`: the first or last N lines (default 10, N from 1 to 1000).
    - `wc FILE`: line count, word count, and byte count.
+9. Pipelines (added 2026-12-20): `CMD | CMD [| CMD]`, at most three stages, no redirection. A `|` inside quotes or after `\` is not a separator. The first stage is `cat`, `grep`, `head`, `tail`, `find`, `ls`, or `timeline` with its usual arguments; each later stage reads the previous stage's output and takes no FILE: `grep [-i] [-n] PATTERN`, `head [-n N]`, `tail [-n N]`, or `wc`. Any other shape prints one `usage: ...` line and runs nothing.
+   - Each stage runs in a child process made with `fork()` and joined to the next with `pipe()`. A child does not touch ncurses, runs the Shell's own C command code (no `exec`, `system`, or `popen`), writes its rows to the pipe, and ends with `_exit()`. Error and usage lines go to a separate error pipe, so they are shown and not passed on to the next stage.
+   - The Shell closes every pipe end it does not use, reads only the last stage's output and the error pipe, and reaps every child with `waitpid()`. It then shows the error lines and after them the output.
+   - Limits: one stage writes at most 256 KiB (a notice line is shown when this cuts the output). A pipeline still running after 10 seconds, or when quit is requested, is killed with `SIGKILL` and reaped. A stage ignores `SIGPIPE`, so a later stage that ends early (`head`) only makes the earlier stage's writes fail with `EPIPE`.
 
 ### 6.2 shell_set_evidence_access(enabled)
 
@@ -602,7 +606,7 @@ Rules:
 1. The state is disabled at process start.
 2. It persists across `shell_run()` calls, returns to the house, accusation, and retry.
 3. A may call it from inside a hook. The new state applies from the next command.
-4. While disabled, every command that touches files or directories (`ls`, `cd`, `cat`, `stat`, `grep`, `find`, `head`, `tail`, `wc`, registration) denies `Evidence/` and everything under it. Every argument is normalized and checked as a path, even one that starts with `-`, except the arguments that are never used as a path: the `ls` option, `grep`'s leading `-i`/`-n` and its PATTERN, `find`'s `-name` and its PATTERN, and the `-n` of `head`/`tail` with its number. So `grep Evidence FILE` and `find . -name Evidence` are allowed, but a path such as `-/../Evidence` is denied. An argument that cannot be normalized is denied. `find` lists the `Evidence` folder itself but does not descend into it (the same as `ls`).
+4. While disabled, every command that touches files or directories (`ls`, `cd`, `cat`, `stat`, `grep`, `find`, `head`, `tail`, `wc`, registration) denies `Evidence/` and everything under it. Every argument is normalized and checked as a path, even one that starts with `-`, except the arguments that are never used as a path: the `ls` option, `grep`'s leading `-i`/`-n` and its PATTERN, `find`'s `-name` and its PATTERN, and the `-n` of `head`/`tail` with its number. So `grep Evidence FILE` and `find . -name Evidence` are allowed, but a path such as `-/../Evidence` is denied. An argument that cannot be normalized is denied. `find` lists the `Evidence` folder itself but does not descend into it (the same as `ls`). In a pipeline the same check runs on every stage before anything starts; if any stage is denied, no stage runs.
 5. When the state becomes disabled and the Shell's current directory is inside `Evidence/`, the Shell moves the current directory to the case root and prints a notice on its next screen update.
 6. The state is game-internal and never changes Linux permissions.
 

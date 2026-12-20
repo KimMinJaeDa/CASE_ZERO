@@ -82,7 +82,7 @@ CASE ZERO는 시스템프로그래밍 과목 팀 프로젝트로 만든 **Linux 
 | 📓 House | 수사 노트 | `Tab`으로 등록한 증거와 아직 비어 있는 자리(힌트 한 줄) 확인 |
 | 💻 Shell | Linux 유사 Shell | `ls [-a]`, `cd`, `pwd`, `cat`, `stat`, `help`, `clear`, `exit` |
 | ⏱️ Shell | 포렌식 도구 | `timeline`(수정 시각순 정렬), `relate`(등록한 증거 사이의 연결 고리) |
-| 🔎 Shell | 조사 명령 | `grep`(문자열 검색), `find`(이름으로 파일 찾기), `head`·`tail`(앞/뒤 N줄), `wc`(줄·단어·바이트 수) |
+| 🔎 Shell | 조사 명령 | `grep`(문자열 검색), `find`(이름으로 파일 찾기), `head`·`tail`(앞/뒤 N줄), `wc`(줄·단어·바이트 수), 파이프 `\|`(최대 3단계) |
 | 🗂️ Shell | 샌드박스 | 사건 폴더 밖으로 나갈 수 없고, 잠긴 `Evidence`는 어떤 명령·경로로도 접근 불가 |
 | 🧾 Evidence | 증거 등록 | `register FILE`. Guardian이 먼저 승인한 증거만 로컬에 기록, 중복 집계 없음 |
 | 🛡️ Guardian | 인증 프로세스 | `fork`로 만든 별도 프로세스가 증거를 판정하고, 세 증거가 모이면 Evidence 해제 승인 |
@@ -211,7 +211,7 @@ sequenceDiagram
 
 | 기능 | 설명 |
 | --- | --- |
-| 명령 처리 | `ls [-a]`, `cd`, `pwd`, `cat`, `stat`, `grep`, `find`, `head`, `tail`, `wc`, `timeline`, `register`, `relate`, `help`, `clear`, `exit`. 작은따옴표·큰따옴표 경로를 지원합니다. 외부 프로그램을 실행하지 않고 모두 C로 직접 구현했습니다. |
+| 명령 처리 | `ls [-a]`, `cd`, `pwd`, `cat`, `stat`, `grep`, `find`, `head`, `tail`, `wc`, `timeline`, `register`, `relate`, `help`, `clear`, `exit`와 파이프 `\|`(최대 3단계). 작은따옴표·큰따옴표 경로를 지원합니다. 외부 프로그램을 실행하지 않고 모두 C로 직접 구현했습니다. |
 | 샌드박스 | 사건 폴더 fd 하나를 기준으로 `openat`/`fstatat`과 `O_NOFOLLOW`로 경로를 따라가 바깥으로 나갈 수 없습니다. |
 | Evidence 접근 제한 | 잠긴 동안 `Evidence`는 모든 명령과 경로 표기(`./`, `../`, 중복 `/` 등)에서 거부되고, 권한이 회수되면 루트로 이동합니다. |
 | 사건 데이터 준비 | 시작할 때 `utimensat`으로 사건 파일의 수정 시각을 이야기 속 시각에 맞춥니다. |
@@ -361,6 +361,7 @@ make clean   # case01과 logs/ 삭제
 | `head [-n N] FILE` | 파일 앞부분 N줄 보기 (기본 10줄, N은 1~1000) |
 | `tail [-n N] FILE` | 파일 뒷부분 N줄 보기 (기본 10줄, N은 1~1000) |
 | `wc FILE` | 줄 수, 단어 수, 바이트 수 |
+| `CMD \| CMD [\| CMD]` | 파이프. 최대 3단계. 첫 명령은 `cat`·`grep`·`head`·`tail`·`find`·`ls`·`timeline`, 다음 명령은 FILE 없는 `grep [-i] [-n] PATTERN`·`head [-n N]`·`tail [-n N]`·`wc` (예: `cat Logs/access.log \| grep 21: \| head -n 5`) |
 | `timeline` | 파일을 수정 시각순으로 보기 |
 | `register FILE` | 파일을 증거로 등록 (Guardian 인증) |
 | `relate` | 등록한 증거 사이의 연결 고리 보기 (증거 2개 이상) |
@@ -408,6 +409,7 @@ tests/b/b_note_resize_test.sh
 | `b_register_retry_test.c` | Guardian 승인 후 로컬 기록 실패 → 재시도 → 해제 1회 |
 | `b_help_test.c` | `help` 문구 |
 | `b_shell_search_test.c` | grep, find, head/tail, wc 출력과 fd 누수 없음 |
+| `b_shell_pipe_test.c` | 파이프 출력·3단계·따옴표 안의 `\|`·잘못된 조합 거부, EPIPE·출력 상한, 좀비·fd 누수 없음 |
 | `b_note_resize_test.sh` | 작은 화면에서 메모 뷰어, 닫은 뒤 크기 변경 |
 | `b_shell_resize_test.sh` | 입력 중 크기 변경 시 명령 취소, 닫힌 입력에서 종료 |
 
@@ -456,6 +458,7 @@ tests/b/b_note_resize_test.sh
 | 구분 | 사용 요소 | 적용 위치와 목적 |
 | --- | --- | --- |
 | Process Control | `fork`, `waitpid`, `kill(SIGKILL)` | Guardian 프로세스 생성, 종료 타임아웃 후 강제 종료·회수 (C) |
+| Pipe | `pipe2`, `fork`, `waitpid`, `poll`, `SIGPIPE` 무시, `memfd_create` | Shell 파이프: 단계마다 자식 프로세스를 파이프로 연결, 마지막 출력과 오류만 부모가 읽고 모든 자식 회수, 시간·출력 상한, `tail` 입력 보관 (A, Shell 영역) |
 | IPC | `socketpair(AF_UNIX, SOCK_SEQPACKET)`, `send(MSG_NOSIGNAL)`, `recv(MSG_TRUNC)` | 게임 ↔ Guardian 메시지 12종, 경계 보존·크기 검증 (C) |
 | Multi-threading | `pthread_create`, `pthread_join`, mutex, `pthread_cond_timedwait` | 게임 측 감시 스레드와 메인 스레드의 응답 슬롯·이벤트 큐 보호, 3000ms 응답 대기 (A) |
 | Signal Handling | `sigaction`, `pthread_sigmask`, `SIG_IGN` | 시그널은 메인 스레드만 받게 하고 안전 종료, Guardian 자식은 터미널 시그널 무시 (A, C) |
