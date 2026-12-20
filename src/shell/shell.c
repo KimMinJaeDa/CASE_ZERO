@@ -477,18 +477,63 @@ static int open_parent_for_path(int root_fd, const char *cwd, const char *reques
     return open_directory_beneath(root_fd, normalized);
 }
 
-static void cat_file(int root_fd, const char *cwd, const char *requested, History *history)
+/*
+ * Output of one display line in LINE_CAP pieces, split at UTF-8 boundaries (the same
+ * splitting cat has always used). Feed bytes with text_wrap_put() and end the line with
+ * text_wrap_end(); every ended line becomes at least one history row, even an empty one.
+ */
+typedef struct {
+    char line[LINE_CAP];
+    size_t used;
+} TextWrap;
+
+static void text_wrap_put(History *history, TextWrap *wrap, const char *text, size_t length)
 {
-    if (!requested[0]) {
-        history_add(history, "usage: cat FILE");
-        return;
+    for (size_t i = 0; i < length; ++i) {
+        if (wrap->used + 1 >= sizeof(wrap->line)) {
+            size_t split = utf8_prefix(wrap->line, wrap->used);
+            if (!split) split = wrap->used;
+            history_push(history, wrap->line, split);
+            memmove(wrap->line, wrap->line + split, wrap->used - split);
+            wrap->used -= split;
+        }
+        wrap->line[wrap->used++] = text[i];
     }
+}
+
+static void text_wrap_end(History *history, TextWrap *wrap)
+{
+    history_push(history, wrap->line, wrap->used);
+    wrap->used = 0;
+}
+
+/* Longest piece of one file line handed to a LineHandler at once. */
+#define FILE_LINE_CAP 4096
+
+/* How a piece handed to a LineHandler ends. */
+typedef enum {
+    LINE_PART,  /* the line goes on in the next piece (it is longer than FILE_LINE_CAP) */
+    LINE_END,   /* the line ended with '\n' */
+    LINE_EOF    /* the last line of the file had no '\n' (never empty) */
+} LineEnd;
+
+/* Called once per piece; returns false to stop reading early. */
+typedef bool (*LineHandler)(void *context, const char *text, size_t length, LineEnd end);
+
+/*
+ * Open a case file for reading the way cat always has: the parent is resolved from the
+ * pinned root without following symlinks, the file is opened with O_NOFOLLOW, and only a
+ * regular file is accepted. On failure it prints "<operation>: ..." and returns -1.
+ */
+static int open_case_file(int root_fd, const char *cwd, const char *requested,
+                          const char *operation, History *history)
+{
     char normalized[PATH_CAP];
     const char *filename;
     int parent_fd = open_parent_for_path(root_fd, cwd, requested, normalized, &filename);
     if (parent_fd < 0) {
-        print_error(history, "cat", requested);
-        return;
+        print_error(history, operation, requested);
+        return -1;
     }
     int fd = openat(parent_fd, filename,
                     O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
@@ -496,65 +541,113 @@ static void cat_file(int root_fd, const char *cwd, const char *requested, Histor
     close(parent_fd);
     if (fd < 0) {
         errno = saved_errno;
-        print_error(history, "cat", requested);
-        return;
+        print_error(history, operation, requested);
+        return -1;
     }
     struct stat st;
     if (fstat(fd, &st) < 0) {
         saved_errno = errno;
         close(fd);
         errno = saved_errno;
-        print_error(history, "cat", requested);
-        return;
+        print_error(history, operation, requested);
+        return -1;
     }
     if (!S_ISREG(st.st_mode)) {
         close(fd);
-        history_add(history, "cat: target is not a regular file");
-        return;
+        history_printf(history, "%s: target is not a regular file", operation);
+        return -1;
     }
+    return fd;
+}
 
+/*
+ * Read fd to the end (or until the handler returns false) and hand over its lines with
+ * control characters replaced as cat shows them: '\r' dropped, a tab becomes one space,
+ * other control bytes and DEL become '?'. Returns 0, or -1 with errno on a read error.
+ */
+static int read_text_lines(int fd, LineHandler handler, void *context)
+{
     char chunk[4096];
-    char line[LINE_CAP];
+    char line[FILE_LINE_CAP];
     size_t used = 0;
-    bool failed = false;
     for (;;) {
         ssize_t amount = read(fd, chunk, sizeof(chunk));
         if (amount == 0) break;
         if (amount < 0) {
             if (errno == EINTR) continue;
-            saved_errno = errno;
-            failed = true;
-            break;
+            /* Like cat always did: show what was read of the last line, then fail. */
+            int saved_errno = errno;
+            if (used) handler(context, line, used, LINE_EOF);
+            errno = saved_errno;
+            return -1;
         }
         for (ssize_t i = 0; i < amount; ++i) {
             unsigned char ch = (unsigned char)chunk[i];
             if (ch == '\n') {
-                history_push(history, line, used);
+                bool more = handler(context, line, used, LINE_END);
                 used = 0;
+                if (!more) return 0;
                 continue;
             }
             if (ch == '\r') continue;
             if ((ch < 0x20 && ch != '\t') || ch == 0x7f) ch = '?';
             if (ch == '\t') ch = ' ';
-            if (used + 1 >= sizeof(line)) {
+            if (used == sizeof(line)) {
                 size_t split = utf8_prefix(line, used);
                 if (!split) split = used;
-                history_push(history, line, split);
+                bool more = handler(context, line, split, LINE_PART);
                 memmove(line, line + split, used - split);
                 used -= split;
+                if (!more) return 0;
             }
             line[used++] = (char)ch;
         }
     }
-    if (used) history_push(history, line, used);
+    if (used) handler(context, line, used, LINE_EOF);
+    return 0;
+}
+
+/* Close fd; a read or close error is reported as "<operation>: FILE: error". */
+static void finish_case_file(int fd, int read_result, const char *operation,
+                             const char *requested, History *history)
+{
+    int saved_errno = errno;
+    bool failed = read_result < 0;
     if (close(fd) < 0 && !failed) {
         saved_errno = errno;
         failed = true;
     }
     if (failed) {
         errno = saved_errno;
-        print_error(history, "cat", requested);
+        print_error(history, operation, requested);
     }
+}
+
+/* A LineHandler that shows every line, as cat does. */
+typedef struct {
+    History *history;
+    TextWrap wrap;
+} ShowLines;
+
+static bool show_line(void *context, const char *text, size_t length, LineEnd end)
+{
+    ShowLines *show = context;
+    text_wrap_put(show->history, &show->wrap, text, length);
+    if (end != LINE_PART) text_wrap_end(show->history, &show->wrap);
+    return true;
+}
+
+static void cat_file(int root_fd, const char *cwd, const char *requested, History *history)
+{
+    if (!requested[0]) {
+        history_add(history, "usage: cat FILE");
+        return;
+    }
+    int fd = open_case_file(root_fd, cwd, requested, "cat", history);
+    if (fd < 0) return;
+    ShowLines show = { .history = history };
+    int result = read_text_lines(fd, show_line, &show);
+    finish_case_file(fd, result, "cat", requested, history);
 }
 
 static const char *file_kind(mode_t mode)
