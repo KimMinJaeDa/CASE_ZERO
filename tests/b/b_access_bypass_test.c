@@ -1,5 +1,9 @@
 /*
  * B regression test: Evidence access cannot be bypassed while access is disabled (B4, 6.2 rule 4).
+ * It covers ls/cd/cat/stat/register and the search commands grep/find/head/tail/wc, checks that
+ * search terms (grep PATTERN, find -name PATTERN) are not over-blocked, that find does not
+ * enter Evidence/ while access is disabled, and that symbolic links into Evidence/ are never
+ * followed.
  *
  * It includes src/shell/shell.c so it can call the static execute_command() directly,
  * without ncurses screens or Guardian. Build and run from the repository root:
@@ -47,6 +51,13 @@ static bool history_has_line(const History *history, size_t from, const char *li
 {
     for (size_t i = from; i < history->count; ++i)
         if (strcmp(history_row(history, i), line) == 0) return true;
+    return false;
+}
+
+static bool history_has_prefix(const History *history, size_t from, const char *prefix)
+{
+    for (size_t i = from; i < history->count; ++i)
+        if (strncmp(history_row(history, i), prefix, strlen(prefix)) == 0) return true;
     return false;
 }
 
@@ -110,7 +121,20 @@ static const char *const BYPASS_PATHS[] = {
     "evidence/account_handover_note.txt",
 };
 
-static const char *const COMMANDS[] = { "ls", "ls -a", "ls -la", "cd", "cat", "stat", "register" };
+/*
+ * Each command line with "%s" where the bypass path goes. The first seven are the original
+ * commands (161 attempts per start directory); the rest are the search commands, with the
+ * path in every position they read a path from.
+ */
+static const char *const COMMANDS[] = {
+    "ls %s", "ls -a %s", "ls -la %s", "cd %s", "cat %s", "stat %s", "register %s",
+    "grep x %s", "grep -i -n x %s", "grep x Documents/todo.txt %s", "grep -n Evidence %s",
+    "find %s", "find %s -name '*'", "find %s -name Evidence",
+    "head %s", "head -n 5 %s", "tail %s", "tail -n 5 %s", "wc %s",
+};
+#define ORIGINAL_COMMAND_COUNT 7
+
+static int total_attempts;
 
 static void check_denied(const char *cwd_start)
 {
@@ -124,13 +148,17 @@ static void check_denied(const char *cwd_start)
             char path[PATH_CAP];
             if (cwd_start[0]) from_subdir(BYPASS_PATHS[p], path, sizeof(path));
             else snprintf(path, sizeof(path), "%s", BYPASS_PATHS[p]);
-            snprintf(line, sizeof(line), "%s %s", COMMANDS[c], path);
+            const char *slot = strstr(COMMANDS[c], "%s");
+            snprintf(line, sizeof(line), "%.*s%s%s", (int)(slot - COMMANDS[c]), COMMANDS[c],
+                     path, slot + 2);
             size_t from;
             ShellAction action = run(cwd, cwd_start, line, history, &from);
-            bool blocked = action == ACTION_CONTINUE &&
+            /* Exactly the prompt row and one refusal row: nothing was listed or read. */
+            bool blocked = action == ACTION_CONTINUE && history->count == 2 &&
                            !path_is_evidence(cwd) &&
                            strcmp(cwd, cwd_start) == 0 &&
                            !history_has(history, from, "민호 계정") &&
+                           !history_has(history, from, "[메모] 2026-11-03") &&
                            !history_has_line(history, from, "account_handover_note.txt") &&
                            !history_has(history, from, "Modify") &&
                            (history_has(history, from, "Guardian이 접근을 차단했습니다") ||
@@ -140,7 +168,156 @@ static void check_denied(const char *cwd_start)
             else printf("FAIL  not blocked: cwd=/%s  %s\n", cwd_start, line);
         }
     }
-    CHECK(denied == attempts, "cwd=/%s: %d/%d bypass attempts blocked", cwd_start, denied, attempts);
+    total_attempts += attempts;
+    CHECK(denied == attempts, "cwd=/%s: %d/%d bypass attempts blocked (%zu commands x %zu paths)",
+          cwd_start, denied, attempts, sizeof(COMMANDS) / sizeof(COMMANDS[0]),
+          sizeof(BYPASS_PATHS) / sizeof(BYPASS_PATHS[0]));
+    free(history);
+}
+
+/* Search commands with access disabled: search terms are not paths; Evidence/ is not entered. */
+static void check_search_commands(void)
+{
+    History *history = calloc(1, sizeof(*history));
+    if (!history) { puts("FAIL  out of memory"); ++failures; return; }
+    char cwd[PATH_CAP];
+    size_t from;
+
+    run(cwd, "", "grep Evidence Logs/.guardian.log", history, &from);
+    CHECK(!history_has(history, from, "차단") && history_has(history, from, "보호 대상: Evidence/"),
+          "grep Evidence <file outside Evidence> is not blocked and finds the line");
+    run(cwd, "", "grep -i -n evidence Logs/.guardian.log Documents/todo.txt", history, &from);
+    CHECK(!history_has(history, from, "차단") &&
+          history_has(history, from, "Logs/.guardian.log:1:"),
+          "grep -i -n evidence over two files outside Evidence is not blocked");
+    run(cwd, "Documents", "grep Evidence ../Logs/.guardian.log", history, &from);
+    CHECK(!history_has(history, from, "차단"), "grep Evidence from /Documents is not blocked");
+    run(cwd, "", "find . -name Evidence", history, &from);
+    CHECK(!history_has(history, from, "차단") && history_has_line(history, from, "Evidence/") &&
+          history->count == 2, "find . -name Evidence is not blocked and shows only Evidence/");
+    run(cwd, "", "find -name Evidence", history, &from);
+    CHECK(!history_has(history, from, "차단") && history_has_line(history, from, "Evidence/"),
+          "find -name Evidence (no DIR) is not blocked");
+    run(cwd, "", "head -n 3 Documents/todo.txt", history, &from);
+    CHECK(!history_has(history, from, "차단") && history->count == 4,
+          "head -n 3 outside Evidence is not blocked");
+    run(cwd, "", "tail -n 3 Documents/todo.txt", history, &from);
+    CHECK(!history_has(history, from, "차단") && history->count == 4,
+          "tail -n 3 outside Evidence is not blocked");
+    run(cwd, "", "wc Documents/todo.txt", history, &from);
+    CHECK(!history_has(history, from, "차단") && history_has(history, from, " Documents/todo.txt"),
+          "wc outside Evidence is not blocked");
+
+    /* An argument that only looks like an option is still a path. */
+    run(cwd, "", "grep -x Documents/todo.txt", history, &from);
+    CHECK(history_has_line(history, from, "usage: grep [-i] [-n] PATTERN FILE..."),
+          "grep with an unknown option prints usage");
+    run(cwd, "", "head -n Evidence Documents/todo.txt", history, &from);
+    CHECK(history_has(history, from, "Guardian이 접근을 차단했습니다"),
+          "head -n Evidence: a non-number after -n is checked as a path");
+    run(cwd, "", "find Documents Evidence", history, &from);
+    CHECK(history_has(history, from, "Guardian이 접근을 차단했습니다"),
+          "find with an extra Evidence argument is checked");
+
+    /* find: Evidence/ is listed but never entered while access is disabled. */
+    run(cwd, "", "find", history, &from);
+    CHECK(history_has_line(history, from, "Evidence/") &&
+          !history_has(history, from, "Evidence/account_handover_note.txt") &&
+          history_has_line(history, from, "Documents/todo.txt"),
+          "find (access disabled) lists Evidence/ but nothing inside it");
+    run(cwd, "", "find -name '*note*'", history, &from);
+    CHECK(!history_has(history, from, "account_handover_note.txt") &&
+          history_has_line(history, from, "Documents/meeting_notes.txt"),
+          "find -name '*note*' (access disabled) does not find the note");
+    run(cwd, "Documents", "find ..", history, &from);
+    CHECK(!history_has(history, from, "Evidence/account_handover_note.txt"),
+          "find .. from /Documents (access disabled) does not enter Evidence/");
+
+    CHECK(shell_set_evidence_access(1) == 0, "shell_set_evidence_access(1)");
+    run(cwd, "", "find", history, &from);
+    CHECK(history_has_line(history, from, "Evidence/account_handover_note.txt"),
+          "find (access enabled) lists Evidence/account_handover_note.txt");
+    run(cwd, "", "find -name '*note*'", history, &from);
+    CHECK(history_has_line(history, from, "Evidence/account_handover_note.txt"),
+          "find -name '*note*' (access enabled) finds the note");
+    run(cwd, "", "grep -n minho Evidence/account_handover_note.txt", history, &from);
+    CHECK(history_has(history, from, "민호 계정"), "grep inside Evidence works once access is enabled");
+    run(cwd, "", "head -n 1 Evidence/account_handover_note.txt", history, &from);
+    CHECK(history_has_line(history, from, "[메모] 2026-11-03"),
+          "head inside Evidence works once access is enabled");
+    CHECK(shell_set_evidence_access(0) == 0, "shell_set_evidence_access(0)");
+    free(history);
+}
+
+/*
+ * Symbolic links inside the case copy that point into Evidence/ are never followed, with
+ * access disabled or enabled: the commands must not read the note or list Evidence/.
+ */
+static void check_symlinks(void)
+{
+    char link_dir[700], link_note[700];
+    snprintf(link_dir, sizeof(link_dir), "%s/Documents/evidence_dir_link", case_copy);
+    snprintf(link_note, sizeof(link_note), "%s/Documents/evidence_note_link.txt", case_copy);
+    if (symlink("../Evidence", link_dir) != 0 ||
+        symlink("../Evidence/account_handover_note.txt", link_note) != 0) {
+        perror("FAIL  symlink");
+        ++failures;
+        return;
+    }
+    History *history = calloc(1, sizeof(*history));
+    if (!history) { puts("FAIL  out of memory"); ++failures; return; }
+    static const char *const LINES[] = {
+        "find Documents",
+        "find Documents -name '*'",
+        "find Documents/evidence_dir_link",
+        "find -name account_handover_note.txt",
+        "grep minho Documents/evidence_note_link.txt",
+        "grep -i -n e Documents/evidence_dir_link/account_handover_note.txt",
+        "grep minho Documents/todo.txt Documents/evidence_note_link.txt",
+        "head Documents/evidence_note_link.txt",
+        "head -n 5 Documents/evidence_dir_link/account_handover_note.txt",
+        "tail Documents/evidence_note_link.txt",
+        "tail -n 5 Documents/evidence_dir_link/account_handover_note.txt",
+        "wc Documents/evidence_note_link.txt",
+        "wc Documents/evidence_dir_link/account_handover_note.txt",
+    };
+    size_t line_count = sizeof(LINES) / sizeof(LINES[0]);
+    for (int access = 0; access <= 1; ++access) {
+        if (shell_set_evidence_access(access) != 0) { puts("FAIL  set access"); ++failures; }
+        int safe = 0;
+        for (size_t i = 0; i < line_count; ++i) {
+            char cwd[PATH_CAP];
+            size_t from;
+            run(cwd, "", LINES[i], history, &from);
+            /* Nothing read from the note and nothing listed through the directory link. */
+            bool ok = !history_has(history, from, "민호 계정") &&
+                      !history_has(history, from, "[메모] 2026-11-03") &&
+                      !history_has_prefix(history, from, "Documents/evidence_dir_link/") &&
+                      !history_has(history, from, " 373 ");
+            if (access == 0)
+                ok = ok && !history_has_line(history, from, "Evidence/account_handover_note.txt");
+            /* A file command fails on the link itself: exactly one ENOTDIR or ELOOP error row. */
+            if (strncmp(LINES[i], "find", 4) != 0)
+                ok = ok && history->count == 2 &&
+                     (history_has(history, from, strerror(ENOTDIR)) ||
+                      history_has(history, from, strerror(ELOOP)));
+            if (ok) ++safe;
+            else printf("FAIL  symlink followed (access %d): %s\n", access, LINES[i]);
+        }
+        CHECK(safe == (int)line_count, "access %d: %d/%zu symlink commands did not follow the link",
+              access, safe, line_count);
+    }
+    char cwd[PATH_CAP];
+    size_t from;
+    run(cwd, "", "find Documents", history, &from);
+    CHECK(history_has_line(history, from, "Documents/evidence_dir_link") &&
+          history_has_line(history, from, "Documents/evidence_note_link.txt"),
+          "find lists the symlinks themselves (not as directories)");
+    if (shell_set_evidence_access(0) != 0) { puts("FAIL  set access"); ++failures; }
+    if (unlink(link_dir) != 0 || unlink(link_note) != 0) {
+        perror("FAIL  unlink");
+        ++failures;
+    }
     free(history);
 }
 
@@ -238,6 +415,10 @@ int main(void)
             check_denied("");
             check_denied("Documents");
             check_denied("Logs");
+            printf("INFO  bypass attempts: %d in total (%d before the search commands)\n",
+                   total_attempts, ORIGINAL_COMMAND_COUNT * 23 * 3);
+            check_search_commands();
+            check_symlinks();
             check_other_behaviour();
             evidence_cleanup();
             _exit(failures != 0);
