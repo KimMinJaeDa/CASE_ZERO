@@ -95,7 +95,7 @@ CASE ZERO는 시스템프로그래밍 과목 팀 프로젝트로 만든 **Linux 
 
 ## 🧱 System Architecture
 
-CASE ZERO는 **두 개의 프로세스**로 동작합니다. 게임 프로세스가 시작할 때 Guardian 프로세스를 `fork`하고, 둘은 `socketpair(AF_UNIX, SOCK_SEQPACKET)` 한 쌍으로만 통신합니다.
+CASE ZERO는 **두 개의 프로세스**로 동작합니다. 게임 프로세스가 시작할 때 Guardian 프로세스를 `fork`하고, 둘은 `socketpair(AF_UNIX, SOCK_SEQPACKET)` 한 쌍으로만 통신합니다. Shell에서 파이프를 실행하는 동안에는 단계마다 임시 자식 프로세스를 `fork`해 `pipe`로 연결하고, 끝나면 모두 회수합니다.
 
 ```mermaid
 flowchart LR
@@ -213,7 +213,7 @@ sequenceDiagram
 | --- | --- |
 | 명령 처리 | `ls [-a]`, `cd`, `pwd`, `cat`, `stat`, `grep`, `find`, `head`, `tail`, `wc`, `timeline`, `register`, `relate`, `help`, `clear`, `exit`와 파이프 `\|`(최대 3단계). 작은따옴표·큰따옴표 경로를 지원합니다. 외부 프로그램을 실행하지 않고 모두 C로 직접 구현했습니다. |
 | 샌드박스 | 사건 폴더 fd 하나를 기준으로 `openat`/`fstatat`과 `O_NOFOLLOW`로 경로를 따라가 바깥으로 나갈 수 없습니다. |
-| Evidence 접근 제한 | 잠긴 동안 `Evidence`는 모든 명령과 경로 표기(`./`, `../`, 중복 `/` 등)에서 거부되고, 권한이 회수되면 루트로 이동합니다. |
+| Evidence 접근 제한 | 잠긴 동안 `Evidence`는 모든 명령과 경로 표기(`./`, `../`, 중복 `/`, `-`로 시작하는 경로, 대소문자를 바꾼 `evidence` 등)에서 거부되고, 권한이 회수되면 루트로 이동합니다. 파이프는 모든 단계를 실행 전에 검사하고, 심볼릭 링크는 `O_NOFOLLOW`로 따라가지 않습니다. 우회 회귀 테스트 2346회 시도가 모두 차단됩니다. |
 | 사건 데이터 준비 | 시작할 때 `utimensat`으로 사건 파일의 수정 시각을 이야기 속 시각에 맞춥니다. |
 | KST 표시 | 호스트 `TZ`와 관계없이 `stat`·`timeline`의 시각을 KST로 표시합니다. |
 | 증거 등록 | 파일을 증거 ID로 판별하고, Guardian이 승인한 경우에만 로컬 레지스트리에 기록합니다. 세 번째 기록 순간 해제를 1회 요청합니다. |
@@ -436,6 +436,7 @@ tests/b/b_note_resize_test.sh
 * [ ] 필수 조사 전 작업실 컴퓨터 → 진입 거부 메시지
 * [ ] 필수 조사 후 작업실 컴퓨터 → Shell 진입
 * [ ] `ls -a`, `cd`, `cat`, `stat`, `timeline`으로 조사
+* [ ] `grep`, `find`, `head`/`tail`, `wc`와 파이프(예: `cat … | grep … | head -n 5`)로 조사
 * [ ] 잠긴 `Evidence` 접근 거부 확인
 * [ ] 증거가 아닌 파일 `register` → "다른 증거를 등록해 주세요."
 * [ ] 증거 E-01~E-03 등록, `relate` 확인
@@ -466,7 +467,7 @@ tests/b/b_note_resize_test.sh
 | File Monitoring | `inotify_init1`, `inotify_add_watch` | `Evidence/` 생성·수정·삭제 감지 (C) |
 | File System | `openat`, `fstatat`, `fdopendir`, `O_NOFOLLOW`, `fnmatch`, `lseek` | 사건 폴더 fd 기준 샌드박스, 심볼릭 링크로 탈출 방지, find 재귀 순회, tail 두 번 읽기 (B) |
 | File Metadata | `utimensat`, `stat`의 mtime | 사건 파일 수정 시각 설정, `stat`·`timeline` 포렌식 단서 (B) |
-| Time | `clock_gettime` | 응답 대기 기한, 로그 시각 (A, C) |
+| Time | `clock_gettime` | 응답 대기 기한, 로그 시각, 파이프 10초 제한 (A, C) |
 | Terminal UI | ncursesw, `KEY_RESIZE` | 집·Shell·노트·뷰어 화면, 한글 폭 처리, 창 크기 변경 대응 (A, B) |
 
 ---
@@ -478,6 +479,10 @@ tests/b/b_note_resize_test.sh
 - `timeline`은 파일을 최대 128개까지 나열합니다.
 - 최종 메모 뷰어는 파일 앞 4095바이트까지만 읽습니다.
 - Shell 화면이 최소 크기보다 작은 동안 입력이 닫히면, 종료 시그널이나 화면 크기 복구 전까지 대기 루프를 빠져나오지 못합니다. 일반 입력 경로는 `ERR` 100회 연속 시 Shell을 오류로 끝냅니다.
+- `grep`은 고정 문자열만 찾습니다(정규식 아님). `-i`는 영문 대소문자만 무시합니다.
+- 파이프는 최대 3단계이고, 단계당 출력은 256 KiB, 실행 시간은 10초로 제한합니다.
+- 255바이트를 넘는 줄은 파이프에서 여러 줄로 나뉘어 다음 명령에 전달됩니다.
+- `find`는 깊이 16단계, 결과 4096개까지만 찾습니다.
 - B-32(파일 무결성 비교)와 선택 항목 B-29, B-31, C-03, C-28, C-29는 구현하지 않았습니다.
 
 ---
@@ -494,7 +499,7 @@ tests/b/b_note_resize_test.sh
 
 | 팀원 | 구현 내용 |
 | --- | --- |
-| 김민재 | 집 맵·이동·충돌·근접 조사, 게임 상태 머신, 사건 브리핑, 수사 노트, 범인 선택·엔딩·재도전, `ShellHooks`, 게임 측 감시 스레드(생성·`guardian_poll_event` 루프·mutex/condvar·종료 요청·join), 이벤트 표시, 시그널·종료 처리, Makefile, 전체 흐름 테스트 |
+| 김민재 | 집 맵·이동·충돌·근접 조사, 게임 상태 머신, 사건 브리핑, 수사 노트, 범인 선택·엔딩·재도전, `ShellHooks`, 게임 측 감시 스레드(생성·`guardian_poll_event` 루프·mutex/condvar·종료 요청·join), 이벤트 표시, 시그널·종료 처리, Makefile, 전체 흐름 테스트, 최종 제출 시 Shell 조사 명령(`grep`·`find`·`head`·`tail`·`wc`)과 파이프 추가 |
 | 김도연 | Linux 유사 Shell과 명령어, 사건 데이터(`data/case01/`)와 파일 시각, KST 표시, 샌드박스와 Evidence 접근 제한, 증거 판별·등록·중복 방지, 자동 해제 트리거, `timeline`·`relate`, 최종 메모 뷰어 |
 | 이은호 | Guardian 프로세스 생성·종료·회수, `socketpair` IPC와 메시지 검증, 증거 저장소와 해제 판정, inotify 파일 감시 스레드, 런타임 로그, 자식 프로세스 시그널 처리 |
 
@@ -508,11 +513,12 @@ tests/b/b_note_resize_test.sh
 | --- | --- |
 | 프로젝트명 | CASE ZERO |
 | 장르 | Linux 터미널 기반 디지털 포렌식 추리 게임 |
-| 핵심 구조 | 게임 프로세스(메인 스레드 + 감시 스레드) ↔ Guardian 프로세스(IPC 처리기 + inotify 스레드) |
+| 핵심 구조 | 게임 프로세스(메인 스레드 + 감시 스레드) ↔ Guardian 프로세스(IPC 처리기 + inotify 스레드), 파이프 실행 중에만 단계별 임시 자식 프로세스(`fork` + `pipe`, 끝나면 회수) |
 | 플레이 흐름 | 브리핑 → 집 탐색 → Shell 조사 → 증거 3개 등록 → Evidence 해제 → 범인 지목 |
 | Shell 명령 | 16개 (`ls`, `cd`, `pwd`, `cat`, `stat`, `grep`, `find`, `head`, `tail`, `wc`, `timeline`, `register`, `relate`, `help`, `clear`, `exit`) |
 | IPC 메시지 | 12종 |
-| 코드 규모 | `src/` 약 5,300줄, `tests/` 약 4,600줄 (2026-11-27 main 기준) |
+| Evidence 우회 회귀 테스트 | 2346회 시도 모두 차단 (경로 표기 483, 조사 명령 828, 파이프 1035) |
+| 코드 규모 | `src/` 약 6,300줄, `tests/` 약 5,500줄 (2026-12-20 main 기준) |
 | 개발 환경 | Ubuntu 24.04 (WSL2), C11, GCC, Makefile, ncursesw, pthread |
 
 ---
