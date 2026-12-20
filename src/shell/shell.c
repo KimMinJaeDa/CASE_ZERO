@@ -10,6 +10,8 @@
 #include <fcntl.h>
 #include <fnmatch.h>
 #include <limits.h>
+#include <poll.h>
+#include <signal.h>
 #include <ncurses.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -19,6 +21,7 @@
 #include <strings.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <wchar.h>
@@ -1799,6 +1802,349 @@ static void mark_non_path_arguments(const Arguments *args, bool not_path[ARG_COU
     }
 }
 
+/*
+ * Evidence access enforcement for every command that touches a path (6.2 rule 4).
+ * Every argument is checked as a path, including ones starting with '-'
+ * ("-/../Evidence" normalizes to "Evidence"), except the few that are never used as a
+ * path (mark_non_path_arguments()). An argument that cannot be normalized is denied
+ * rather than passed through. Returns false (after printing why) if the command must not run.
+ */
+static bool evidence_check_passes(const char *cwd, const Arguments *args, History *history)
+{
+    if (evidence_access_enabled) return true;
+    const char *command = args->values[0];
+    bool not_path[ARG_COUNT];
+    mark_non_path_arguments(args, not_path);
+    for (size_t i = 1; i < args->count; ++i) {
+        if (not_path[i]) continue;
+        char normalized[PATH_CAP];
+        if (!normalize_path(cwd, args->values[i], normalized, sizeof(normalized))) {
+            print_error(history, command, args->values[i]);
+            return false;
+        }
+        if (path_is_evidence(normalized)) {
+            if (strcmp(command, REGISTER_COMMAND) == 0)
+                history_add(history, WRONG_EVIDENCE_MESSAGE);
+            else
+                history_printf(history, "%s: %s: Guardian이 접근을 차단했습니다", command,
+                               args->values[i]);
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Pipelines: CMD | CMD [| CMD], each stage a child process joined by pipe(). */
+#define PIPE_STAGE_MAX 3
+/* A pipeline still running after this long is killed. */
+#define PIPE_TIMEOUT_MS 10000
+#define PIPE_USAGE "usage: CMD | grep [-i] [-n] PATTERN / head [-n N] / tail [-n N] / wc " \
+                   "(CMD: cat grep head tail find ls timeline, 최대 3단계)"
+
+/*
+ * Split input at each '|' that is outside quotes and not escaped, with the same quoting
+ * rules as parse_arguments(). Returns the number of stages (1 if there is no '|'), or 0 if
+ * a stage is empty or there are more than PIPE_STAGE_MAX.
+ */
+static size_t split_pipeline(const char *input, char stages[PIPE_STAGE_MAX][INPUT_CAP])
+{
+    size_t count = 0, start = 0;
+    char quote = '\0';
+    bool escaped = false;
+    for (size_t i = 0;; ++i) {
+        char ch = input[i];
+        if (ch && escaped) {
+            escaped = false;
+            continue;
+        }
+        if (ch == '\\' && quote != '\'') {
+            escaped = true;
+            continue;
+        }
+        if (ch && quote) {
+            if (ch == quote) quote = '\0';
+            continue;
+        }
+        if (ch == '\'' || ch == '"') {
+            quote = ch;
+            continue;
+        }
+        if (ch && ch != '|') continue;
+        /* No '|' at all: an ordinary command line (even an empty one), left as it is. */
+        if (!ch && count == 0) return 1;
+        /* End of one stage: at '|' or at the end of the input. */
+        size_t length = i - start;
+        if (count == PIPE_STAGE_MAX || length >= INPUT_CAP) return 0;
+        memcpy(stages[count], input + start, length);
+        stages[count][length] = '\0';
+        if (strspn(stages[count], " \t") == length) return 0;
+        ++count;
+        if (!ch) return count;
+        start = i + 1;
+    }
+}
+
+static bool command_is(const Arguments *args, const char *name)
+{
+    return strcmp(args->values[0], name) == 0;
+}
+
+/*
+ * The first stage may be cat, grep, head, tail, find, ls, or timeline (with their usual
+ * arguments). Each later stage reads the pipe and takes no FILE: grep [-i] [-n] PATTERN,
+ * head [-n N], tail [-n N], or wc.
+ */
+static bool pipeline_shape_ok(const Arguments *stages, size_t count)
+{
+    const Arguments *first = &stages[0];
+    if (!(command_is(first, "cat") || command_is(first, "grep") || command_is(first, "head") ||
+          command_is(first, "tail") || command_is(first, "find") || command_is(first, "ls") ||
+          command_is(first, "timeline")))
+        return false;
+    for (size_t s = 1; s < count; ++s) {
+        const Arguments *args = &stages[s];
+        if (command_is(args, "grep")) {
+            size_t i = 1;
+            while (i < args->count && is_grep_option(args->values[i])) ++i;
+            if (i + 1 != args->count || args->values[i][0] == '-') return false;
+        } else if (command_is(args, "head") || command_is(args, "tail")) {
+            unsigned long n;
+            if (!(args->count == 1 || (args->count == 3 && strcmp(args->values[1], "-n") == 0 &&
+                                       parse_line_count(args->values[2], &n))))
+                return false;
+        } else if (command_is(args, "wc")) {
+            if (args->count != 1) return false;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* One stage, in its child process: the usual command code, writing to history->pipe. */
+static void run_pipeline_stage(int root_fd, const char *cwd, const Arguments *args,
+                               History *history)
+{
+    if (command_is(args, "cat")) {
+        if (args->count != 2) history_error(history, "usage: cat FILE");
+        else cat_file(root_fd, cwd, args->values[1], history);
+    } else if (command_is(args, "grep")) {
+        grep_files(root_fd, cwd, args, history);
+    } else if (command_is(args, "head") || command_is(args, "tail")) {
+        head_tail_file(root_fd, cwd, args, command_is(args, "tail"), history);
+    } else if (command_is(args, "find")) {
+        find_files(root_fd, cwd, args, history);
+    } else if (command_is(args, "ls")) {
+        ls_command(root_fd, cwd, args, history);
+    } else if (command_is(args, "timeline")) {
+        if (args->count != 1) history_error(history, "usage: timeline");
+        else show_timeline(history);
+    } else if (command_is(args, "wc")) {
+        wc_command(root_fd, cwd, args, history);
+    }
+}
+
+/* Child side of a stage. Never returns; touches no ncurses state and ends with _exit(). */
+static void pipeline_child(int root_fd, const char *cwd, const Arguments *args, int input,
+                           int output, int errors)
+{
+    /* A later stage (head) may end first: get EPIPE from write() instead of dying. */
+    struct sigaction ignore = { .sa_handler = SIG_IGN };
+    sigemptyset(&ignore.sa_mask);
+    sigaction(SIGPIPE, &ignore, NULL);
+    /* Ctrl+C and the other quit signals end the stage instead of the game's flag handler. */
+    struct sigaction standard = { .sa_handler = SIG_DFL };
+    sigemptyset(&standard.sa_mask);
+    sigaction(SIGINT, &standard, NULL);
+    sigaction(SIGTERM, &standard, NULL);
+    sigaction(SIGHUP, &standard, NULL);
+
+    static History child_history;  /* only .pipe is used: rows go to the pipes */
+    static PipeOutput pipe_output;
+    pipe_output = (PipeOutput){ .out_fd = output, .err_fd = errors };
+    child_history.pipe = &pipe_output;
+    pipe_input_fd = input;
+    run_pipeline_stage(root_fd, cwd, args, &child_history);
+    _exit(0);
+}
+
+/* Bytes read back from one pipe, at most cap; the rest is read and dropped. */
+typedef struct {
+    char *data;
+    size_t length;
+    size_t cap;
+    bool open;
+} PipeText;
+
+/* Read what is ready on text's fd; returns false at EOF or on an error. */
+static bool pipe_text_read(int fd, PipeText *text)
+{
+    char chunk[4096];
+    ssize_t amount = read(fd, chunk, sizeof(chunk));
+    if (amount < 0) return errno == EINTR || errno == EAGAIN;
+    if (amount == 0) return false;
+    size_t room = text->cap - text->length;
+    size_t keep = (size_t)amount < room ? (size_t)amount : room;
+    if (keep) {
+        char *next = realloc(text->data, text->length + keep);
+        if (!next) return true;  /* keep reading so the stages can finish; drop the bytes */
+        text->data = next;
+        memcpy(text->data + text->length, chunk, keep);
+        text->length += keep;
+    }
+    return true;
+}
+
+static void push_pipe_text(History *history, const PipeText *text)
+{
+    size_t start = 0;
+    for (size_t i = 0; i < text->length; ++i) {
+        if (text->data[i] != '\n') continue;
+        history_push(history, text->data + start, i - start);
+        start = i + 1;
+    }
+    if (start < text->length) history_push(history, text->data + start, text->length - start);
+}
+
+static long elapsed_ms(const struct timespec *since)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (long)(now.tv_sec - since->tv_sec) * 1000 + (now.tv_nsec - since->tv_nsec) / 1000000;
+}
+
+/*
+ * Run the stages, each in a child made by fork() and joined to the next by pipe(). Only the
+ * last stage's output comes back to this process, which pushes it to the history after the
+ * error lines of all stages. Every unused pipe end is closed right away, every child is
+ * reaped with waitpid(), and a pipeline still running after PIPE_TIMEOUT_MS is killed.
+ */
+static void run_pipeline(int root_fd, const char *cwd, const Arguments *stages, size_t count,
+                         History *history, const ShellHooks *hooks)
+{
+    int error_pipe[2];
+    if (pipe2(error_pipe, O_CLOEXEC) < 0) {
+        print_error(history, "pipe", "|");
+        return;
+    }
+    pid_t children[PIPE_STAGE_MAX];
+    size_t started = 0;
+    int previous = -1;  /* read end of the last started stage's output */
+    bool start_failed = false;
+    for (size_t s = 0; s < count; ++s) {
+        int output[2];
+        if (pipe2(output, O_CLOEXEC) < 0) {
+            start_failed = true;
+            break;
+        }
+        pid_t child = fork();
+        if (child < 0) {
+            int saved_errno = errno;
+            close(output[0]);
+            close(output[1]);
+            errno = saved_errno;
+            start_failed = true;
+            break;
+        }
+        if (child == 0) {
+            close(output[0]);
+            close(error_pipe[0]);
+            pipeline_child(root_fd, cwd, &stages[s], previous, output[1], error_pipe[1]);
+        }
+        children[started++] = child;
+        close(output[1]);
+        if (previous >= 0) close(previous);
+        previous = output[0];
+    }
+    int start_errno = errno;
+    close(error_pipe[1]);
+
+    bool timed_out = false;
+    PipeText out = { .cap = PIPE_OUTPUT_CAP, .open = !start_failed && previous >= 0 };
+    PipeText err = { .cap = PIPE_ERROR_CAP * PIPE_STAGE_MAX, .open = true };
+    if (start_failed) {
+        /* Stop the stages already running: they see EPIPE or are killed. */
+        if (previous >= 0) close(previous);
+        previous = -1;
+        for (size_t i = 0; i < started; ++i) kill(children[i], SIGKILL);
+    }
+    struct timespec begin;
+    clock_gettime(CLOCK_MONOTONIC, &begin);
+    while (out.open || err.open) {
+        long left = PIPE_TIMEOUT_MS - elapsed_ms(&begin);
+        if (!timed_out && (left <= 0 || quit_now(hooks))) {
+            timed_out = true;
+            for (size_t i = 0; i < started; ++i) kill(children[i], SIGKILL);
+        }
+        /* After a kill every write end closes at once; give the EOFs a short moment. */
+        if (timed_out && left < -1000) break;
+        struct pollfd fds[2];
+        nfds_t used = 0;
+        int out_index = -1, err_index = -1;
+        if (out.open) {
+            fds[used] = (struct pollfd){ .fd = previous, .events = POLLIN };
+            out_index = (int)used++;
+        }
+        if (err.open) {
+            fds[used] = (struct pollfd){ .fd = error_pipe[0], .events = POLLIN };
+            err_index = (int)used++;
+        }
+        int ready = poll(fds, used, timed_out ? 100 : (left > 200 ? 200 : (int)left + 1));
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (out_index >= 0 && fds[out_index].revents)
+            out.open = pipe_text_read(previous, &out);
+        if (err_index >= 0 && fds[err_index].revents)
+            err.open = pipe_text_read(error_pipe[0], &err);
+    }
+    if (previous >= 0) close(previous);
+    close(error_pipe[0]);
+    for (size_t i = 0; i < started; ++i) {
+        /* Normally already exited (both pipes reached EOF); otherwise it was just killed. */
+        if (!timed_out && (out.open || err.open)) kill(children[i], SIGKILL);
+        while (waitpid(children[i], NULL, 0) < 0 && errno == EINTR) {
+        }
+    }
+
+    push_pipe_text(history, &err);
+    push_pipe_text(history, &out);
+    free(err.data);
+    free(out.data);
+    if (start_failed) {
+        errno = start_errno;
+        print_error(history, "pipe", "|");
+    }
+    if (timed_out) history_add(history, "pipe: 시간이 초과되어 명령을 중단했습니다.");
+}
+
+/* A command line with '|': check every stage, then run them. */
+static void execute_pipeline(int root_fd, const char *cwd, char stages[PIPE_STAGE_MAX][INPUT_CAP],
+                             size_t count, History *history, const ShellHooks *hooks)
+{
+    static Arguments stage_args[PIPE_STAGE_MAX];
+    for (size_t s = 0; s < count; ++s) {
+        const char *parse_error;
+        if (!parse_arguments(stages[s], &stage_args[s], &parse_error)) {
+            history_printf(history, "parse: %s", parse_error);
+            return;
+        }
+        if (!stage_args[s].count) {
+            history_add(history, PIPE_USAGE);
+            return;
+        }
+    }
+    /* One stage pointing into Evidence/ stops the whole line (6.2 rule 4). */
+    for (size_t s = 0; s < count; ++s)
+        if (!evidence_check_passes(cwd, &stage_args[s], history)) return;
+    if (!pipeline_shape_ok(stage_args, count)) {
+        history_add(history, PIPE_USAGE);
+        return;
+    }
+    run_pipeline(root_fd, cwd, stage_args, count, history, hooks);
+}
+
 static ShellAction execute_command(int root_fd, char *cwd, const char *input, History *history,
                                    const ShellHooks *hooks)
 {
@@ -1806,6 +2152,15 @@ static ShellAction execute_command(int root_fd, char *cwd, const char *input, Hi
     if (cwd[0]) snprintf(prompt, sizeof(prompt), "~/%s$ %s", cwd, input);
     else snprintf(prompt, sizeof(prompt), "~$ %s", input);
     history_add(history, prompt);
+
+    /* A '|' outside quotes makes a pipeline. */
+    static char stages[PIPE_STAGE_MAX][INPUT_CAP];
+    size_t stage_count = split_pipeline(input, stages);
+    if (stage_count != 1) {
+        if (stage_count == 0) history_add(history, PIPE_USAGE);
+        else execute_pipeline(root_fd, cwd, stages, stage_count, history, hooks);
+        return ACTION_CONTINUE;
+    }
 
     Arguments args;
     const char *parse_error;
@@ -1816,33 +2171,7 @@ static ShellAction execute_command(int root_fd, char *cwd, const char *input, Hi
     if (!args.count) return ACTION_CONTINUE;
     const char *command = args.values[0];
 
-    /*
-     * Evidence access enforcement for every command that touches a path (6.2 rule 4).
-     * Every argument is checked as a path, including ones starting with '-'
-     * ("-/../Evidence" normalizes to "Evidence"), except the few that are never used as a
-     * path (mark_non_path_arguments()). An argument that cannot be normalized is denied
-     * rather than passed through.
-     */
-    if (!evidence_access_enabled) {
-        bool not_path[ARG_COUNT];
-        mark_non_path_arguments(&args, not_path);
-        for (size_t i = 1; i < args.count; ++i) {
-            if (not_path[i]) continue;
-            char normalized[PATH_CAP];
-            if (!normalize_path(cwd, args.values[i], normalized, sizeof(normalized))) {
-                print_error(history, command, args.values[i]);
-                return ACTION_CONTINUE;
-            }
-            if (path_is_evidence(normalized)) {
-                if (strcmp(command, REGISTER_COMMAND) == 0)
-                    history_add(history, WRONG_EVIDENCE_MESSAGE);
-                else
-                    history_printf(history, "%s: %s: Guardian이 접근을 차단했습니다", command,
-                                   args.values[i]);
-                return ACTION_CONTINUE;
-            }
-        }
-    }
+    if (!evidence_check_passes(cwd, &args, history)) return ACTION_CONTINUE;
 
     if (strcmp(command, "help") == 0) {
         if (!require_count(&args, 1, 1, "help", history)) return ACTION_CONTINUE;
