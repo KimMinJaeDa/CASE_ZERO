@@ -28,6 +28,7 @@ static const char *const EXPECTED[] = {
     "find [DIR] [-name 패턴]        이름으로 파일 찾기 (예: -name '*.log')",
     "head/tail [-n N] FILE  파일 앞/뒤 N줄 보기 (기본 10줄)",
     "wc FILE          줄 수, 단어 수, 바이트 수 세기",
+    "CMD | grep/head/tail/wc  파이프: 앞 명령의 출력을 이어 받기 (최대 3단계)",
     "register FILE    파일을 증거로 등록 (Guardian 인증)",
     "relate           등록한 증거 사이의 연결 고리 보기 (증거 2개 이상)",
     "",

@@ -41,6 +41,7 @@
 | — | 전체 흐름 테스트 | #26 | `ee00b03` | 완료 | `tests/a/full_flow_test.sh` |
 | — | Shell 조사 명령(grep, find, head/tail, wc) | #35 | `33bebb0` | 완료 | 2026-12-20. 기능 ID 없음. find `3f38411`, head/tail `80e2bd9`, wc `6f13432`, cat 공통 함수 분리 `0ae6c58`. Shell(B 영역) 작업으로, 최종 제출 일정에 맞춰 A가 구현 |
 | — | Evidence 검사 수정(경로가 아닌 인자 제외) | #35 | `575801e` | 완료 | 2026-12-20. `grep Evidence FILE`, `find . -name Evidence` 과잉 차단 해소. 우회 시도 테스트 483회 → 1311회 |
+| — | Shell 파이프(`\|`, 최대 3단계) | #36 | `0429ebd` | 완료 | 2026-12-20. 기능 ID 없음. Shell(B 영역) 작업으로, 최종 제출 일정에 맞춰 A가 구현. 출력 대상 분리 `b7077f0`, 파이프 입력 `ae1abe5`. pipe2·fork·waitpid, 우회 시도 테스트 1311회 → 2346회 |
 
 ## B — Shell / Filesystem / Forensics / 증거 (김도연)
 
