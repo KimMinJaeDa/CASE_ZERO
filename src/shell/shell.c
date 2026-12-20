@@ -133,7 +133,7 @@ static bool path_is_evidence(const char *normalized)
            (normalized[length] == '\0' || normalized[length] == '/');
 }
 
-/* The only options any command accepts: ls -a / -la / -al. */
+/* The options ls accepts: -a / -la / -al. */
 static bool is_ls_option(const char *arg)
 {
     return strcmp(arg, "-a") == 0 || strcmp(arg, "-la") == 0 || strcmp(arg, "-al") == 0;
@@ -1542,6 +1542,45 @@ static void show_relations(History *history)
     }
 }
 
+static bool all_digits(const char *text)
+{
+    if (!text[0]) return false;
+    for (const char *p = text; *p; ++p)
+        if (*p < '0' || *p > '9') return false;
+    return true;
+}
+
+/*
+ * Mark the arguments that a command never uses as a path, so the Evidence check skips
+ * them. Only these exact forms, in the positions the command itself accepts them:
+ *   ls:        the option in position 1 (-a, -la, -al)
+ *   grep:      the leading -i / -n options and the PATTERN after them (PATTERN never starts
+ *              with '-'; grep_files() rejects that)
+ *   find:      -name and its PATTERN, in position 1-2 or 2-3
+ *   head/tail: -n and its number, in position 1-2
+ * Everything else, including any other argument that starts with '-', is a path.
+ */
+static void mark_non_path_arguments(const Arguments *args, bool not_path[ARG_COUNT])
+{
+    memset(not_path, 0, ARG_COUNT * sizeof(*not_path));
+    const char *command = args->values[0];
+    if (strcmp(command, "ls") == 0) {
+        if (args->count > 1 && is_ls_option(args->values[1])) not_path[1] = true;
+    } else if (strcmp(command, "grep") == 0) {
+        size_t i = 1;
+        for (; i < args->count && is_grep_option(args->values[i]); ++i) not_path[i] = true;
+        if (i < args->count && args->values[i][0] != '-') not_path[i] = true;
+    } else if (strcmp(command, "find") == 0) {
+        if (args->count > 2 && strcmp(args->values[1], "-name") == 0)
+            not_path[1] = not_path[2] = true;
+        else if (args->count > 3 && strcmp(args->values[2], "-name") == 0)
+            not_path[2] = not_path[3] = true;
+    } else if (strcmp(command, "head") == 0 || strcmp(command, "tail") == 0) {
+        if (args->count > 2 && strcmp(args->values[1], "-n") == 0 && all_digits(args->values[2]))
+            not_path[1] = not_path[2] = true;
+    }
+}
+
 static ShellAction execute_command(int root_fd, char *cwd, const char *input, History *history,
                                    const ShellHooks *hooks)
 {
@@ -1562,12 +1601,15 @@ static ShellAction execute_command(int root_fd, char *cwd, const char *input, Hi
     /*
      * Evidence access enforcement for every command that touches a path (6.2 rule 4).
      * Every argument is checked as a path, including ones starting with '-'
-     * ("-/../Evidence" normalizes to "Evidence"). Only a real ls option is skipped.
-     * An argument that cannot be normalized is denied rather than passed through.
+     * ("-/../Evidence" normalizes to "Evidence"), except the few that are never used as a
+     * path (mark_non_path_arguments()). An argument that cannot be normalized is denied
+     * rather than passed through.
      */
     if (!evidence_access_enabled) {
+        bool not_path[ARG_COUNT];
+        mark_non_path_arguments(&args, not_path);
         for (size_t i = 1; i < args.count; ++i) {
-            if (strcmp(command, "ls") == 0 && i == 1 && is_ls_option(args.values[i])) continue;
+            if (not_path[i]) continue;
             char normalized[PATH_CAP];
             if (!normalize_path(cwd, args.values[i], normalized, sizeof(normalized))) {
                 print_error(history, command, args.values[i]);
