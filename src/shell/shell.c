@@ -998,6 +998,37 @@ static void head_tail_file(int root_fd, const char *cwd, const Arguments *args, 
     finish_case_file(fd, result, command, requested, history);
 }
 
+/* wc FILE: lines ('\n' count), words (runs of non-space bytes) and bytes of the file. */
+static void wc_file(int root_fd, const char *cwd, const char *requested, History *history)
+{
+    int fd = open_case_file(root_fd, cwd, requested, "wc", history);
+    if (fd < 0) return;
+    unsigned long long lines = 0, words = 0, bytes = 0;
+    bool in_word = false;
+    char chunk[4096];
+    int result = 0;
+    for (;;) {
+        ssize_t amount = read(fd, chunk, sizeof(chunk));
+        if (amount == 0) break;
+        if (amount < 0) {
+            if (errno == EINTR) continue;
+            result = -1;
+            break;
+        }
+        bytes += (unsigned long long)amount;
+        for (ssize_t i = 0; i < amount; ++i) {
+            char ch = chunk[i];
+            if (ch == '\n') ++lines;
+            bool space = ch == ' ' || ch == '\n' || ch == '\t' || ch == '\r' || ch == '\v' ||
+                         ch == '\f';
+            if (!space && !in_word) ++words;
+            in_word = !space;
+        }
+    }
+    if (result == 0) history_printf(history, "%llu %llu %llu %s", lines, words, bytes, requested);
+    finish_case_file(fd, result, "wc", requested, history);
+}
+
 static const char *file_kind(mode_t mode)
 {
     if (S_ISREG(mode)) return "regular file";
@@ -1617,6 +1648,9 @@ static ShellAction execute_command(int root_fd, char *cwd, const char *input, Hi
         find_files(root_fd, cwd, &args, history);
     } else if (strcmp(command, "head") == 0 || strcmp(command, "tail") == 0) {
         head_tail_file(root_fd, cwd, &args, command[0] == 't', history);
+    } else if (strcmp(command, "wc") == 0) {
+        if (!require_count(&args, 2, 2, "wc FILE", history)) return ACTION_CONTINUE;
+        wc_file(root_fd, cwd, args.values[1], history);
     } else if (strcmp(command, "stat") == 0) {
         if (!require_count(&args, 2, 2, "stat FILE", history)) return ACTION_CONTINUE;
         stat_file(root_fd, cwd, args.values[1], history);
