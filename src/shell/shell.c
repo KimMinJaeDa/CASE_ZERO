@@ -8,6 +8,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <limits.h>
 #include <ncurses.h>
 #include <stdarg.h>
@@ -132,7 +133,7 @@ static bool path_is_evidence(const char *normalized)
            (normalized[length] == '\0' || normalized[length] == '/');
 }
 
-/* The only options any command accepts: ls -a / -la / -al. */
+/* The options ls accepts: -a / -la / -al. */
 static bool is_ls_option(const char *arg)
 {
     return strcmp(arg, "-a") == 0 || strcmp(arg, "-la") == 0 || strcmp(arg, "-al") == 0;
@@ -477,18 +478,63 @@ static int open_parent_for_path(int root_fd, const char *cwd, const char *reques
     return open_directory_beneath(root_fd, normalized);
 }
 
-static void cat_file(int root_fd, const char *cwd, const char *requested, History *history)
+/*
+ * Output of one display line in LINE_CAP pieces, split at UTF-8 boundaries (the same
+ * splitting cat has always used). Feed bytes with text_wrap_put() and end the line with
+ * text_wrap_end(); every ended line becomes at least one history row, even an empty one.
+ */
+typedef struct {
+    char line[LINE_CAP];
+    size_t used;
+} TextWrap;
+
+static void text_wrap_put(History *history, TextWrap *wrap, const char *text, size_t length)
 {
-    if (!requested[0]) {
-        history_add(history, "usage: cat FILE");
-        return;
+    for (size_t i = 0; i < length; ++i) {
+        if (wrap->used + 1 >= sizeof(wrap->line)) {
+            size_t split = utf8_prefix(wrap->line, wrap->used);
+            if (!split) split = wrap->used;
+            history_push(history, wrap->line, split);
+            memmove(wrap->line, wrap->line + split, wrap->used - split);
+            wrap->used -= split;
+        }
+        wrap->line[wrap->used++] = text[i];
     }
+}
+
+static void text_wrap_end(History *history, TextWrap *wrap)
+{
+    history_push(history, wrap->line, wrap->used);
+    wrap->used = 0;
+}
+
+/* Longest piece of one file line handed to a LineHandler at once. */
+#define FILE_LINE_CAP 4096
+
+/* How a piece handed to a LineHandler ends. */
+typedef enum {
+    LINE_PART,  /* the line goes on in the next piece (it is longer than FILE_LINE_CAP) */
+    LINE_END,   /* the line ended with '\n' */
+    LINE_EOF    /* the last line of the file had no '\n' (never empty) */
+} LineEnd;
+
+/* Called once per piece; returns false to stop reading early. */
+typedef bool (*LineHandler)(void *context, const char *text, size_t length, LineEnd end);
+
+/*
+ * Open a case file for reading the way cat always has: the parent is resolved from the
+ * pinned root without following symlinks, the file is opened with O_NOFOLLOW, and only a
+ * regular file is accepted. On failure it prints "<operation>: ..." and returns -1.
+ */
+static int open_case_file(int root_fd, const char *cwd, const char *requested,
+                          const char *operation, History *history)
+{
     char normalized[PATH_CAP];
     const char *filename;
     int parent_fd = open_parent_for_path(root_fd, cwd, requested, normalized, &filename);
     if (parent_fd < 0) {
-        print_error(history, "cat", requested);
-        return;
+        print_error(history, operation, requested);
+        return -1;
     }
     int fd = openat(parent_fd, filename,
                     O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
@@ -496,65 +542,491 @@ static void cat_file(int root_fd, const char *cwd, const char *requested, Histor
     close(parent_fd);
     if (fd < 0) {
         errno = saved_errno;
-        print_error(history, "cat", requested);
-        return;
+        print_error(history, operation, requested);
+        return -1;
     }
     struct stat st;
     if (fstat(fd, &st) < 0) {
         saved_errno = errno;
         close(fd);
         errno = saved_errno;
-        print_error(history, "cat", requested);
-        return;
+        print_error(history, operation, requested);
+        return -1;
     }
     if (!S_ISREG(st.st_mode)) {
         close(fd);
-        history_add(history, "cat: target is not a regular file");
-        return;
+        history_printf(history, "%s: target is not a regular file", operation);
+        return -1;
     }
+    return fd;
+}
 
+/*
+ * Read fd to the end (or until the handler returns false) and hand over its lines with
+ * control characters replaced as cat shows them: '\r' dropped, a tab becomes one space,
+ * other control bytes and DEL become '?'. Returns 0, or -1 with errno on a read error.
+ */
+static int read_text_lines(int fd, LineHandler handler, void *context)
+{
     char chunk[4096];
-    char line[LINE_CAP];
+    char line[FILE_LINE_CAP];
     size_t used = 0;
-    bool failed = false;
     for (;;) {
         ssize_t amount = read(fd, chunk, sizeof(chunk));
         if (amount == 0) break;
         if (amount < 0) {
             if (errno == EINTR) continue;
-            saved_errno = errno;
-            failed = true;
-            break;
+            /* Like cat always did: show what was read of the last line, then fail. */
+            int saved_errno = errno;
+            if (used) handler(context, line, used, LINE_EOF);
+            errno = saved_errno;
+            return -1;
         }
         for (ssize_t i = 0; i < amount; ++i) {
             unsigned char ch = (unsigned char)chunk[i];
             if (ch == '\n') {
-                history_push(history, line, used);
+                bool more = handler(context, line, used, LINE_END);
                 used = 0;
+                if (!more) return 0;
                 continue;
             }
             if (ch == '\r') continue;
             if ((ch < 0x20 && ch != '\t') || ch == 0x7f) ch = '?';
             if (ch == '\t') ch = ' ';
-            if (used + 1 >= sizeof(line)) {
+            if (used == sizeof(line)) {
                 size_t split = utf8_prefix(line, used);
                 if (!split) split = used;
-                history_push(history, line, split);
+                bool more = handler(context, line, split, LINE_PART);
                 memmove(line, line + split, used - split);
                 used -= split;
+                if (!more) return 0;
             }
             line[used++] = (char)ch;
         }
     }
-    if (used) history_push(history, line, used);
+    if (used) handler(context, line, used, LINE_EOF);
+    return 0;
+}
+
+/* Close fd; a read or close error is reported as "<operation>: FILE: error". */
+static void finish_case_file(int fd, int read_result, const char *operation,
+                             const char *requested, History *history)
+{
+    int saved_errno = errno;
+    bool failed = read_result < 0;
     if (close(fd) < 0 && !failed) {
         saved_errno = errno;
         failed = true;
     }
     if (failed) {
         errno = saved_errno;
-        print_error(history, "cat", requested);
+        print_error(history, operation, requested);
     }
+}
+
+/* A LineHandler that shows every line, as cat does. */
+typedef struct {
+    History *history;
+    TextWrap wrap;
+} ShowLines;
+
+static bool show_line(void *context, const char *text, size_t length, LineEnd end)
+{
+    ShowLines *show = context;
+    text_wrap_put(show->history, &show->wrap, text, length);
+    if (end != LINE_PART) text_wrap_end(show->history, &show->wrap);
+    return true;
+}
+
+static void cat_file(int root_fd, const char *cwd, const char *requested, History *history)
+{
+    if (!requested[0]) {
+        history_add(history, "usage: cat FILE");
+        return;
+    }
+    int fd = open_case_file(root_fd, cwd, requested, "cat", history);
+    if (fd < 0) return;
+    ShowLines show = { .history = history };
+    int result = read_text_lines(fd, show_line, &show);
+    finish_case_file(fd, result, "cat", requested, history);
+}
+
+#define GREP_USAGE "grep [-i] [-n] PATTERN FILE..."
+
+static unsigned char ascii_lower(unsigned char ch)
+{
+    return ch >= 'A' && ch <= 'Z' ? (unsigned char)(ch - 'A' + 'a') : ch;
+}
+
+/* Fixed-string search (no regular expressions); ignore_case folds ASCII letters only. */
+static bool contains_text(const char *text, size_t length, const char *pattern,
+                          size_t pattern_length, bool ignore_case)
+{
+    if (pattern_length > length) return false;
+    for (size_t start = 0; start + pattern_length <= length; ++start) {
+        size_t i = 0;
+        while (i < pattern_length) {
+            unsigned char a = (unsigned char)text[start + i];
+            unsigned char b = (unsigned char)pattern[i];
+            if (ignore_case ? ascii_lower(a) != ascii_lower(b) : a != b) break;
+            ++i;
+        }
+        if (i == pattern_length) return true;
+    }
+    return false;
+}
+
+/* A LineHandler that shows the lines containing the pattern. */
+typedef struct {
+    History *history;
+    const char *pattern;
+    size_t pattern_length;
+    bool ignore_case;
+    bool line_numbers;
+    const char *file_label;  /* shown as "FILE:" when more than one file is searched */
+    unsigned long line_number;
+    bool inside_line;        /* the previous piece was a LINE_PART of the same line */
+} GrepLines;
+
+static bool grep_line(void *context, const char *text, size_t length, LineEnd end)
+{
+    GrepLines *grep = context;
+    /* A line longer than FILE_LINE_CAP is searched piece by piece under one line number. */
+    if (!grep->inside_line) ++grep->line_number;
+    grep->inside_line = end == LINE_PART;
+    if (!contains_text(text, length, grep->pattern, grep->pattern_length, grep->ignore_case))
+        return true;
+
+    TextWrap wrap = { .used = 0 };
+    if (grep->file_label) {
+        text_wrap_put(grep->history, &wrap, grep->file_label, strlen(grep->file_label));
+        text_wrap_put(grep->history, &wrap, ":", 1);
+    }
+    if (grep->line_numbers) {
+        char number[32];
+        int written = snprintf(number, sizeof(number), "%lu:", grep->line_number);
+        if (written > 0 && (size_t)written < sizeof(number))
+            text_wrap_put(grep->history, &wrap, number, (size_t)written);
+    }
+    text_wrap_put(grep->history, &wrap, text, length);
+    text_wrap_end(grep->history, &wrap);
+    return true;
+}
+
+static bool is_grep_option(const char *arg)
+{
+    return strcmp(arg, "-i") == 0 || strcmp(arg, "-n") == 0;
+}
+
+/* grep [-i] [-n] PATTERN FILE...: options come first; PATTERN never starts with '-'. */
+static void grep_files(int root_fd, const char *cwd, const Arguments *args, History *history)
+{
+    bool ignore_case = false, line_numbers = false;
+    size_t index = 1;
+    for (; index < args->count && is_grep_option(args->values[index]); ++index) {
+        if (args->values[index][1] == 'i') ignore_case = true;
+        else line_numbers = true;
+    }
+    if (index + 2 > args->count || args->values[index][0] == '-') {
+        history_add(history, "usage: " GREP_USAGE);
+        return;
+    }
+    const char *pattern = args->values[index++];
+    bool several = args->count - index > 1;
+    for (; index < args->count; ++index) {
+        const char *requested = args->values[index];
+        int fd = open_case_file(root_fd, cwd, requested, "grep", history);
+        if (fd < 0) continue;
+        GrepLines grep = {
+            .history = history,
+            .pattern = pattern,
+            .pattern_length = strlen(pattern),
+            .ignore_case = ignore_case,
+            .line_numbers = line_numbers,
+            .file_label = several ? requested : NULL,
+        };
+        int result = read_text_lines(fd, grep_line, &grep);
+        finish_case_file(fd, result, "grep", requested, history);
+    }
+}
+
+#define FIND_USAGE "find [DIR] [-name PATTERN]"
+/* Directory levels find descends below its start directory. */
+#define FIND_DEPTH_LIMIT 16
+/* Entries find looks at in one run, matched or not. */
+#define FIND_VISIT_LIMIT (DIR_ENTRY_LIMIT * 4)
+
+typedef struct {
+    History *history;
+    const char *pattern;     /* fnmatch() pattern for the name, or NULL for every entry */
+    char **paths;            /* found paths from the case root, a directory ending in '/' */
+    size_t count;
+    size_t capacity;
+    size_t visited;
+    bool limited;            /* DIR_ENTRY_LIMIT results or FIND_VISIT_LIMIT entries reached */
+    bool too_deep;           /* a directory below FIND_DEPTH_LIMIT was not entered */
+    bool too_long;           /* an entry whose path does not fit PATH_CAP was skipped */
+    bool allocation_failed;
+} FindState;
+
+static bool find_add(FindState *state, const char *path, bool is_dir)
+{
+    if (state->count == DIR_ENTRY_LIMIT) {
+        state->limited = true;
+        return false;
+    }
+    if (state->count == state->capacity) {
+        size_t next_capacity = state->capacity ? state->capacity * 2 : 16;
+        char **next = realloc(state->paths, next_capacity * sizeof(*next));
+        if (!next) {
+            state->allocation_failed = true;
+            return false;
+        }
+        state->paths = next;
+        state->capacity = next_capacity;
+    }
+    size_t length = strlen(path);
+    char *copy = malloc(length + 2);
+    if (!copy) {
+        state->allocation_failed = true;
+        return false;
+    }
+    memcpy(copy, path, length);
+    if (is_dir) copy[length++] = '/';
+    copy[length] = '\0';
+    state->paths[state->count++] = copy;
+    return true;
+}
+
+/*
+ * Walk the directory open as dir_fd (taken over and closed here) whose path from the case
+ * root is relative. Types come from fstatat(AT_SYMLINK_NOFOLLOW) and subdirectories are
+ * opened with O_NOFOLLOW, so a symbolic link is listed but never followed. While Evidence
+ * access is disabled, Evidence/ itself is listed but not entered (the ls rule).
+ */
+static void find_walk(FindState *state, int dir_fd, const char *relative, int depth)
+{
+    DIR *dir = fdopendir(dir_fd);
+    if (!dir) {
+        int saved_errno = errno;
+        close(dir_fd);
+        errno = saved_errno;
+        print_error(state->history, "find", relative[0] ? relative : ".");
+        return;
+    }
+    for (;;) {
+        if (state->limited || state->allocation_failed) break;
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) {
+            if (errno) print_error(state->history, "find", relative[0] ? relative : ".");
+            break;
+        }
+        const char *name = entry->d_name;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+        if (++state->visited > FIND_VISIT_LIMIT) {
+            state->limited = true;
+            break;
+        }
+        char path[PATH_CAP];
+        int written = snprintf(path, sizeof(path), "%s%s%s", relative, relative[0] ? "/" : "",
+                               name);
+        if (written < 0 || (size_t)written >= sizeof(path)) {
+            state->too_long = true;
+            continue;
+        }
+        struct stat st;
+        if (fstatat(dirfd(dir), name, &st, AT_SYMLINK_NOFOLLOW) < 0) {
+            print_error(state->history, "find", path);
+            continue;
+        }
+        bool is_dir = S_ISDIR(st.st_mode);
+        if ((!state->pattern || fnmatch(state->pattern, name, 0) == 0) &&
+            !find_add(state, path, is_dir))
+            break;
+        if (!is_dir) continue;
+        if (!evidence_access_enabled && path_is_evidence(path)) continue;
+        if (depth + 1 >= FIND_DEPTH_LIMIT) {
+            state->too_deep = true;
+            continue;
+        }
+        int child = openat(dirfd(dir), name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (child < 0) {
+            print_error(state->history, "find", path);
+            continue;
+        }
+        find_walk(state, child, path, depth + 1);
+    }
+    closedir(dir);
+}
+
+static int compare_paths(const void *left, const void *right)
+{
+    const char *const *a = left;
+    const char *const *b = right;
+    int result = strcasecmp(*a, *b);
+    return result ? result : strcmp(*a, *b);
+}
+
+/* find [DIR] [-name PATTERN]: entries below DIR (default: here), sorted, from the case root. */
+static void find_files(int root_fd, const char *cwd, const Arguments *args, History *history)
+{
+    const char *start = "", *pattern = NULL;
+    bool valid = false;
+    if (args->count == 1) {
+        valid = true;
+    } else if (args->count == 2) {
+        start = args->values[1];
+        valid = start[0] != '-';
+    } else if (args->count == 3) {
+        pattern = args->values[2];
+        valid = strcmp(args->values[1], "-name") == 0;
+    } else if (args->count == 4) {
+        start = args->values[1];
+        pattern = args->values[3];
+        valid = start[0] != '-' && strcmp(args->values[2], "-name") == 0;
+    }
+    if (!valid) {
+        history_add(history, "usage: " FIND_USAGE);
+        return;
+    }
+    char normalized[PATH_CAP];
+    if (!normalize_path(cwd, start, normalized, sizeof(normalized))) {
+        print_error(history, "find", start[0] ? start : ".");
+        return;
+    }
+    /* execute_command() checks this first; kept here so find never starts inside Evidence/. */
+    if (!evidence_access_enabled && path_is_evidence(normalized)) {
+        history_printf(history, "find: %s: Guardian이 접근을 차단했습니다", start);
+        return;
+    }
+    int fd = open_directory_beneath(root_fd, normalized);
+    if (fd < 0) {
+        print_error(history, "find", start[0] ? start : ".");
+        return;
+    }
+    FindState state = { .history = history, .pattern = pattern };
+    find_walk(&state, fd, normalized, 0);
+    if (state.count > 1) qsort(state.paths, state.count, sizeof(*state.paths), compare_paths);
+    if (state.count == 0) history_add(history, "(no match)");
+    for (size_t i = 0; i < state.count; ++i) {
+        history_add(history, state.paths[i]);
+        free(state.paths[i]);
+    }
+    free(state.paths);
+    if (state.limited)
+        history_add(history, "find: search limited to 4096 results / 16384 entries");
+    if (state.too_deep) history_add(history, "find: directories deeper than 16 levels were skipped");
+    if (state.too_long) history_add(history, "find: entries with too long a path were skipped");
+    if (state.allocation_failed) history_add(history, "find: memory limit reached; results are partial");
+}
+
+#define HEAD_USAGE "head [-n N] FILE  (N: 1-1000)"
+#define TAIL_USAGE "tail [-n N] FILE  (N: 1-1000)"
+#define LINE_COUNT_DEFAULT 10
+#define LINE_COUNT_MAX 1000
+
+/* A LineHandler that shows lines first..first+count-1 (counted from 0) and then stops. */
+typedef struct {
+    ShowLines show;
+    unsigned long first;
+    unsigned long count;
+    unsigned long line;  /* index of the line the next piece belongs to */
+} LineRange;
+
+static bool show_line_range(void *context, const char *text, size_t length, LineEnd end)
+{
+    LineRange *range = context;
+    if (range->line >= range->first + range->count) return false;
+    if (range->line >= range->first) show_line(&range->show, text, length, end);
+    if (end != LINE_PART) ++range->line;
+    return range->line < range->first + range->count;
+}
+
+/* A LineHandler that only counts lines. */
+static bool count_line(void *context, const char *text, size_t length, LineEnd end)
+{
+    (void)text;
+    (void)length;
+    if (end != LINE_PART) ++*(unsigned long *)context;
+    return true;
+}
+
+/* N for -n: digits only, 1..LINE_COUNT_MAX. */
+static bool parse_line_count(const char *text, unsigned long *out)
+{
+    if (!text[0] || strlen(text) > 4) return false;
+    unsigned long value = 0;
+    for (const char *p = text; *p; ++p) {
+        if (*p < '0' || *p > '9') return false;
+        value = value * 10 + (unsigned long)(*p - '0');
+    }
+    if (value < 1 || value > LINE_COUNT_MAX) return false;
+    *out = value;
+    return true;
+}
+
+/* head/tail [-n N] FILE: the first or last N lines (default 10), shown as cat shows them. */
+static void head_tail_file(int root_fd, const char *cwd, const Arguments *args, bool tail,
+                           History *history)
+{
+    const char *command = tail ? "tail" : "head";
+    unsigned long count = LINE_COUNT_DEFAULT;
+    const char *requested = NULL;
+    if (args->count == 2) {
+        requested = args->values[1];
+    } else if (args->count == 4 && strcmp(args->values[1], "-n") == 0 &&
+               parse_line_count(args->values[2], &count)) {
+        requested = args->values[3];
+    }
+    if (!requested || !requested[0]) {
+        history_add(history, tail ? "usage: " TAIL_USAGE : "usage: " HEAD_USAGE);
+        return;
+    }
+    int fd = open_case_file(root_fd, cwd, requested, command, history);
+    if (fd < 0) return;
+    LineRange range = { .show = { .history = history }, .first = 0, .count = count };
+    int result = 0;
+    if (tail) {
+        /* Count the lines first, then read again from the start; nothing is buffered. */
+        unsigned long total = 0;
+        result = read_text_lines(fd, count_line, &total);
+        if (result == 0 && lseek(fd, 0, SEEK_SET) < 0) result = -1;
+        range.first = total > count ? total - count : 0;
+    }
+    if (result == 0) result = read_text_lines(fd, show_line_range, &range);
+    finish_case_file(fd, result, command, requested, history);
+}
+
+/* wc FILE: lines ('\n' count), words (runs of non-space bytes) and bytes of the file. */
+static void wc_file(int root_fd, const char *cwd, const char *requested, History *history)
+{
+    int fd = open_case_file(root_fd, cwd, requested, "wc", history);
+    if (fd < 0) return;
+    unsigned long long lines = 0, words = 0, bytes = 0;
+    bool in_word = false;
+    char chunk[4096];
+    int result = 0;
+    for (;;) {
+        ssize_t amount = read(fd, chunk, sizeof(chunk));
+        if (amount == 0) break;
+        if (amount < 0) {
+            if (errno == EINTR) continue;
+            result = -1;
+            break;
+        }
+        bytes += (unsigned long long)amount;
+        for (ssize_t i = 0; i < amount; ++i) {
+            char ch = chunk[i];
+            if (ch == '\n') ++lines;
+            bool space = ch == ' ' || ch == '\n' || ch == '\t' || ch == '\r' || ch == '\v' ||
+                         ch == '\f';
+            if (!space && !in_word) ++words;
+            in_word = !space;
+        }
+    }
+    if (result == 0) history_printf(history, "%llu %llu %llu %s", lines, words, bytes, requested);
+    finish_case_file(fd, result, "wc", requested, history);
 }
 
 static const char *file_kind(mode_t mode)
@@ -1070,6 +1542,45 @@ static void show_relations(History *history)
     }
 }
 
+static bool all_digits(const char *text)
+{
+    if (!text[0]) return false;
+    for (const char *p = text; *p; ++p)
+        if (*p < '0' || *p > '9') return false;
+    return true;
+}
+
+/*
+ * Mark the arguments that a command never uses as a path, so the Evidence check skips
+ * them. Only these exact forms, in the positions the command itself accepts them:
+ *   ls:        the option in position 1 (-a, -la, -al)
+ *   grep:      the leading -i / -n options and the PATTERN after them (PATTERN never starts
+ *              with '-'; grep_files() rejects that)
+ *   find:      -name and its PATTERN, in position 1-2 or 2-3
+ *   head/tail: -n and its number, in position 1-2
+ * Everything else, including any other argument that starts with '-', is a path.
+ */
+static void mark_non_path_arguments(const Arguments *args, bool not_path[ARG_COUNT])
+{
+    memset(not_path, 0, ARG_COUNT * sizeof(*not_path));
+    const char *command = args->values[0];
+    if (strcmp(command, "ls") == 0) {
+        if (args->count > 1 && is_ls_option(args->values[1])) not_path[1] = true;
+    } else if (strcmp(command, "grep") == 0) {
+        size_t i = 1;
+        for (; i < args->count && is_grep_option(args->values[i]); ++i) not_path[i] = true;
+        if (i < args->count && args->values[i][0] != '-') not_path[i] = true;
+    } else if (strcmp(command, "find") == 0) {
+        if (args->count > 2 && strcmp(args->values[1], "-name") == 0)
+            not_path[1] = not_path[2] = true;
+        else if (args->count > 3 && strcmp(args->values[2], "-name") == 0)
+            not_path[2] = not_path[3] = true;
+    } else if (strcmp(command, "head") == 0 || strcmp(command, "tail") == 0) {
+        if (args->count > 2 && strcmp(args->values[1], "-n") == 0 && all_digits(args->values[2]))
+            not_path[1] = not_path[2] = true;
+    }
+}
+
 static ShellAction execute_command(int root_fd, char *cwd, const char *input, History *history,
                                    const ShellHooks *hooks)
 {
@@ -1090,12 +1601,15 @@ static ShellAction execute_command(int root_fd, char *cwd, const char *input, Hi
     /*
      * Evidence access enforcement for every command that touches a path (6.2 rule 4).
      * Every argument is checked as a path, including ones starting with '-'
-     * ("-/../Evidence" normalizes to "Evidence"). Only a real ls option is skipped.
-     * An argument that cannot be normalized is denied rather than passed through.
+     * ("-/../Evidence" normalizes to "Evidence"), except the few that are never used as a
+     * path (mark_non_path_arguments()). An argument that cannot be normalized is denied
+     * rather than passed through.
      */
     if (!evidence_access_enabled) {
+        bool not_path[ARG_COUNT];
+        mark_non_path_arguments(&args, not_path);
         for (size_t i = 1; i < args.count; ++i) {
-            if (strcmp(command, "ls") == 0 && i == 1 && is_ls_option(args.values[i])) continue;
+            if (not_path[i]) continue;
             char normalized[PATH_CAP];
             if (!normalize_path(cwd, args.values[i], normalized, sizeof(normalized))) {
                 print_error(history, command, args.values[i]);
@@ -1125,6 +1639,10 @@ static ShellAction execute_command(int root_fd, char *cwd, const char *input, Hi
             "",
             "[수사 도구]",
             "timeline         파일을 수정 시각순으로 보기",
+            "grep [-i] [-n] 문자열 FILE...  문자열 찾기 (-i 대소문자 무시, -n 줄 번호)",
+            "find [DIR] [-name 패턴]        이름으로 파일 찾기 (예: -name '*.log')",
+            "head/tail [-n N] FILE  파일 앞/뒤 N줄 보기 (기본 10줄)",
+            "wc FILE          줄 수, 단어 수, 바이트 수 세기",
             REGISTER_COMMAND " FILE    파일을 증거로 등록 (Guardian 인증)",
             "relate           등록한 증거 사이의 연결 고리 보기 (증거 2개 이상)",
             "",
@@ -1170,6 +1688,15 @@ static ShellAction execute_command(int root_fd, char *cwd, const char *input, Hi
             strcmp(normalized, FINAL_NOTE_PATH) == 0)
             return view_final_note(root_fd, cwd, history, hooks);
         cat_file(root_fd, cwd, args.values[1], history);
+    } else if (strcmp(command, "grep") == 0) {
+        grep_files(root_fd, cwd, &args, history);
+    } else if (strcmp(command, "find") == 0) {
+        find_files(root_fd, cwd, &args, history);
+    } else if (strcmp(command, "head") == 0 || strcmp(command, "tail") == 0) {
+        head_tail_file(root_fd, cwd, &args, command[0] == 't', history);
+    } else if (strcmp(command, "wc") == 0) {
+        if (!require_count(&args, 2, 2, "wc FILE", history)) return ACTION_CONTINUE;
+        wc_file(root_fd, cwd, args.values[1], history);
     } else if (strcmp(command, "stat") == 0) {
         if (!require_count(&args, 2, 2, "stat FILE", history)) return ACTION_CONTINUE;
         stat_file(root_fd, cwd, args.values[1], history);
