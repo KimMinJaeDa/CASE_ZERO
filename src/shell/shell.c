@@ -8,6 +8,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <limits.h>
 #include <ncurses.h>
 #include <stdarg.h>
@@ -749,6 +750,177 @@ static void grep_files(int root_fd, const char *cwd, const Arguments *args, Hist
     }
 }
 
+#define FIND_USAGE "find [DIR] [-name PATTERN]"
+/* Directory levels find descends below its start directory. */
+#define FIND_DEPTH_LIMIT 16
+/* Entries find looks at in one run, matched or not. */
+#define FIND_VISIT_LIMIT (DIR_ENTRY_LIMIT * 4)
+
+typedef struct {
+    History *history;
+    const char *pattern;     /* fnmatch() pattern for the name, or NULL for every entry */
+    char **paths;            /* found paths from the case root, a directory ending in '/' */
+    size_t count;
+    size_t capacity;
+    size_t visited;
+    bool limited;            /* DIR_ENTRY_LIMIT results or FIND_VISIT_LIMIT entries reached */
+    bool too_deep;           /* a directory below FIND_DEPTH_LIMIT was not entered */
+    bool too_long;           /* an entry whose path does not fit PATH_CAP was skipped */
+    bool allocation_failed;
+} FindState;
+
+static bool find_add(FindState *state, const char *path, bool is_dir)
+{
+    if (state->count == DIR_ENTRY_LIMIT) {
+        state->limited = true;
+        return false;
+    }
+    if (state->count == state->capacity) {
+        size_t next_capacity = state->capacity ? state->capacity * 2 : 16;
+        char **next = realloc(state->paths, next_capacity * sizeof(*next));
+        if (!next) {
+            state->allocation_failed = true;
+            return false;
+        }
+        state->paths = next;
+        state->capacity = next_capacity;
+    }
+    size_t length = strlen(path);
+    char *copy = malloc(length + 2);
+    if (!copy) {
+        state->allocation_failed = true;
+        return false;
+    }
+    memcpy(copy, path, length);
+    if (is_dir) copy[length++] = '/';
+    copy[length] = '\0';
+    state->paths[state->count++] = copy;
+    return true;
+}
+
+/*
+ * Walk the directory open as dir_fd (taken over and closed here) whose path from the case
+ * root is relative. Types come from fstatat(AT_SYMLINK_NOFOLLOW) and subdirectories are
+ * opened with O_NOFOLLOW, so a symbolic link is listed but never followed. While Evidence
+ * access is disabled, Evidence/ itself is listed but not entered (the ls rule).
+ */
+static void find_walk(FindState *state, int dir_fd, const char *relative, int depth)
+{
+    DIR *dir = fdopendir(dir_fd);
+    if (!dir) {
+        int saved_errno = errno;
+        close(dir_fd);
+        errno = saved_errno;
+        print_error(state->history, "find", relative[0] ? relative : ".");
+        return;
+    }
+    for (;;) {
+        if (state->limited || state->allocation_failed) break;
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) {
+            if (errno) print_error(state->history, "find", relative[0] ? relative : ".");
+            break;
+        }
+        const char *name = entry->d_name;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+        if (++state->visited > FIND_VISIT_LIMIT) {
+            state->limited = true;
+            break;
+        }
+        char path[PATH_CAP];
+        int written = snprintf(path, sizeof(path), "%s%s%s", relative, relative[0] ? "/" : "",
+                               name);
+        if (written < 0 || (size_t)written >= sizeof(path)) {
+            state->too_long = true;
+            continue;
+        }
+        struct stat st;
+        if (fstatat(dirfd(dir), name, &st, AT_SYMLINK_NOFOLLOW) < 0) {
+            print_error(state->history, "find", path);
+            continue;
+        }
+        bool is_dir = S_ISDIR(st.st_mode);
+        if ((!state->pattern || fnmatch(state->pattern, name, 0) == 0) &&
+            !find_add(state, path, is_dir))
+            break;
+        if (!is_dir) continue;
+        if (!evidence_access_enabled && path_is_evidence(path)) continue;
+        if (depth + 1 >= FIND_DEPTH_LIMIT) {
+            state->too_deep = true;
+            continue;
+        }
+        int child = openat(dirfd(dir), name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (child < 0) {
+            print_error(state->history, "find", path);
+            continue;
+        }
+        find_walk(state, child, path, depth + 1);
+    }
+    closedir(dir);
+}
+
+static int compare_paths(const void *left, const void *right)
+{
+    const char *const *a = left;
+    const char *const *b = right;
+    int result = strcasecmp(*a, *b);
+    return result ? result : strcmp(*a, *b);
+}
+
+/* find [DIR] [-name PATTERN]: entries below DIR (default: here), sorted, from the case root. */
+static void find_files(int root_fd, const char *cwd, const Arguments *args, History *history)
+{
+    const char *start = "", *pattern = NULL;
+    bool valid = false;
+    if (args->count == 1) {
+        valid = true;
+    } else if (args->count == 2) {
+        start = args->values[1];
+        valid = start[0] != '-';
+    } else if (args->count == 3) {
+        pattern = args->values[2];
+        valid = strcmp(args->values[1], "-name") == 0;
+    } else if (args->count == 4) {
+        start = args->values[1];
+        pattern = args->values[3];
+        valid = start[0] != '-' && strcmp(args->values[2], "-name") == 0;
+    }
+    if (!valid) {
+        history_add(history, "usage: " FIND_USAGE);
+        return;
+    }
+    char normalized[PATH_CAP];
+    if (!normalize_path(cwd, start, normalized, sizeof(normalized))) {
+        print_error(history, "find", start[0] ? start : ".");
+        return;
+    }
+    /* execute_command() checks this first; kept here so find never starts inside Evidence/. */
+    if (!evidence_access_enabled && path_is_evidence(normalized)) {
+        history_printf(history, "find: %s: Guardian이 접근을 차단했습니다", start);
+        return;
+    }
+    int fd = open_directory_beneath(root_fd, normalized);
+    if (fd < 0) {
+        print_error(history, "find", start[0] ? start : ".");
+        return;
+    }
+    FindState state = { .history = history, .pattern = pattern };
+    find_walk(&state, fd, normalized, 0);
+    if (state.count > 1) qsort(state.paths, state.count, sizeof(*state.paths), compare_paths);
+    if (state.count == 0) history_add(history, "(no match)");
+    for (size_t i = 0; i < state.count; ++i) {
+        history_add(history, state.paths[i]);
+        free(state.paths[i]);
+    }
+    free(state.paths);
+    if (state.limited)
+        history_add(history, "find: search limited to 4096 results / 16384 entries");
+    if (state.too_deep) history_add(history, "find: directories deeper than 16 levels were skipped");
+    if (state.too_long) history_add(history, "find: entries with too long a path were skipped");
+    if (state.allocation_failed) history_add(history, "find: memory limit reached; results are partial");
+}
+
 static const char *file_kind(mode_t mode)
 {
     if (S_ISREG(mode)) return "regular file";
@@ -1364,6 +1536,8 @@ static ShellAction execute_command(int root_fd, char *cwd, const char *input, Hi
         cat_file(root_fd, cwd, args.values[1], history);
     } else if (strcmp(command, "grep") == 0) {
         grep_files(root_fd, cwd, &args, history);
+    } else if (strcmp(command, "find") == 0) {
+        find_files(root_fd, cwd, &args, history);
     } else if (strcmp(command, "stat") == 0) {
         if (!require_count(&args, 2, 2, "stat FILE", history)) return ACTION_CONTINUE;
         stat_file(root_fd, cwd, args.values[1], history);
