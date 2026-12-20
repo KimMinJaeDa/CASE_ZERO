@@ -921,6 +921,83 @@ static void find_files(int root_fd, const char *cwd, const Arguments *args, Hist
     if (state.allocation_failed) history_add(history, "find: memory limit reached; results are partial");
 }
 
+#define HEAD_USAGE "head [-n N] FILE  (N: 1-1000)"
+#define TAIL_USAGE "tail [-n N] FILE  (N: 1-1000)"
+#define LINE_COUNT_DEFAULT 10
+#define LINE_COUNT_MAX 1000
+
+/* A LineHandler that shows lines first..first+count-1 (counted from 0) and then stops. */
+typedef struct {
+    ShowLines show;
+    unsigned long first;
+    unsigned long count;
+    unsigned long line;  /* index of the line the next piece belongs to */
+} LineRange;
+
+static bool show_line_range(void *context, const char *text, size_t length, LineEnd end)
+{
+    LineRange *range = context;
+    if (range->line >= range->first + range->count) return false;
+    if (range->line >= range->first) show_line(&range->show, text, length, end);
+    if (end != LINE_PART) ++range->line;
+    return range->line < range->first + range->count;
+}
+
+/* A LineHandler that only counts lines. */
+static bool count_line(void *context, const char *text, size_t length, LineEnd end)
+{
+    (void)text;
+    (void)length;
+    if (end != LINE_PART) ++*(unsigned long *)context;
+    return true;
+}
+
+/* N for -n: digits only, 1..LINE_COUNT_MAX. */
+static bool parse_line_count(const char *text, unsigned long *out)
+{
+    if (!text[0] || strlen(text) > 4) return false;
+    unsigned long value = 0;
+    for (const char *p = text; *p; ++p) {
+        if (*p < '0' || *p > '9') return false;
+        value = value * 10 + (unsigned long)(*p - '0');
+    }
+    if (value < 1 || value > LINE_COUNT_MAX) return false;
+    *out = value;
+    return true;
+}
+
+/* head/tail [-n N] FILE: the first or last N lines (default 10), shown as cat shows them. */
+static void head_tail_file(int root_fd, const char *cwd, const Arguments *args, bool tail,
+                           History *history)
+{
+    const char *command = tail ? "tail" : "head";
+    unsigned long count = LINE_COUNT_DEFAULT;
+    const char *requested = NULL;
+    if (args->count == 2) {
+        requested = args->values[1];
+    } else if (args->count == 4 && strcmp(args->values[1], "-n") == 0 &&
+               parse_line_count(args->values[2], &count)) {
+        requested = args->values[3];
+    }
+    if (!requested || !requested[0]) {
+        history_add(history, tail ? "usage: " TAIL_USAGE : "usage: " HEAD_USAGE);
+        return;
+    }
+    int fd = open_case_file(root_fd, cwd, requested, command, history);
+    if (fd < 0) return;
+    LineRange range = { .show = { .history = history }, .first = 0, .count = count };
+    int result = 0;
+    if (tail) {
+        /* Count the lines first, then read again from the start; nothing is buffered. */
+        unsigned long total = 0;
+        result = read_text_lines(fd, count_line, &total);
+        if (result == 0 && lseek(fd, 0, SEEK_SET) < 0) result = -1;
+        range.first = total > count ? total - count : 0;
+    }
+    if (result == 0) result = read_text_lines(fd, show_line_range, &range);
+    finish_case_file(fd, result, command, requested, history);
+}
+
 static const char *file_kind(mode_t mode)
 {
     if (S_ISREG(mode)) return "regular file";
@@ -1538,6 +1615,8 @@ static ShellAction execute_command(int root_fd, char *cwd, const char *input, Hi
         grep_files(root_fd, cwd, &args, history);
     } else if (strcmp(command, "find") == 0) {
         find_files(root_fd, cwd, &args, history);
+    } else if (strcmp(command, "head") == 0 || strcmp(command, "tail") == 0) {
+        head_tail_file(root_fd, cwd, &args, command[0] == 't', history);
     } else if (strcmp(command, "stat") == 0) {
         if (!require_count(&args, 2, 2, "stat FILE", history)) return ACTION_CONTINUE;
         stat_file(root_fd, cwd, args.values[1], history);
