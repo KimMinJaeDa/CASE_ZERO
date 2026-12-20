@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -119,6 +120,13 @@ typedef enum {
 /* Evidence access state (game-internal, never changes Linux permissions). */
 static int evidence_access_enabled;
 
+/*
+ * Input of a pipeline stage after the first: the read end of the previous stage's pipe.
+ * Set only in a pipeline child process; -1 everywhere else. grep, head, tail, and wc read it
+ * when they are given no FILE.
+ */
+static int pipe_input_fd = -1;
+
 /* Case directory of the running shell_run() call (for timeline). */
 static const char *shell_case_directory = "";
 
@@ -157,15 +165,12 @@ static bool is_ls_option(const char *arg)
     return strcmp(arg, "-a") == 0 || strcmp(arg, "-la") == 0 || strcmp(arg, "-al") == 0;
 }
 
-/* Write all of text, then '\n'. Returns false on an error (EPIPE included). */
-static bool write_row(int fd, const char *text, size_t length)
+/* Write all length bytes. Returns false on an error (EPIPE included). */
+static bool write_all(int fd, const char *data, size_t length)
 {
-    char row[LINE_CAP + 1];
-    memcpy(row, text, length);
-    row[length++] = '\n';
     size_t done = 0;
     while (done < length) {
-        ssize_t amount = write(fd, row + done, length - done);
+        ssize_t amount = write(fd, data + done, length - done);
         if (amount < 0) {
             if (errno == EINTR) continue;
             return false;
@@ -173,6 +178,15 @@ static bool write_row(int fd, const char *text, size_t length)
         done += (size_t)amount;
     }
     return true;
+}
+
+/* Write text (shorter than LINE_CAP) and then '\n'. */
+static bool write_row(int fd, const char *text, size_t length)
+{
+    char row[LINE_CAP + 1];
+    memcpy(row, text, length);
+    row[length++] = '\n';
+    return write_all(fd, row, length);
 }
 
 /* Send one row to a pipe, keeping within cap; after a failure or the cap nothing more is sent. */
@@ -532,6 +546,39 @@ static void list_directory(int root_fd, const char *cwd, const char *requested,
     if (allocation_failed) history_error(history, "%s", "ls: memory limit reached; listing is partial");
 }
 
+static bool require_count(const Arguments *args, size_t minimum, size_t maximum,
+                          const char *usage, History *history)
+{
+    if (args->count >= minimum && args->count <= maximum) return true;
+    history_error(history, "usage: %s", usage);
+    return false;
+}
+
+/* ls [-a] [DIR] (-la and -al mean -a). */
+static void ls_command(int root_fd, const char *cwd, const Arguments *args, History *history)
+{
+    if (!require_count(args, 1, 3, "ls [-a] [DIR]", history)) return;
+    bool hidden = false;
+    const char *path = "";
+    if (args->count == 2) {
+        if (args->values[1][0] == '-') {
+            if (!is_ls_option(args->values[1])) {
+                history_error(history, "ls: unknown option: %s", args->values[1]);
+                return;
+            }
+            hidden = true;
+        } else path = args->values[1];
+    } else if (args->count == 3) {
+        if (!is_ls_option(args->values[1])) {
+            history_error(history, "ls: unknown option: %s", args->values[1]);
+            return;
+        }
+        hidden = true;
+        path = args->values[2];
+    }
+    list_directory(root_fd, cwd, path, hidden, history);
+}
+
 static bool change_directory(int root_fd, char *cwd, const char *requested, History *history)
 {
     char normalized[PATH_CAP];
@@ -817,11 +864,27 @@ static void grep_files(int root_fd, const char *cwd, const Arguments *args, Hist
         if (args->values[index][1] == 'i') ignore_case = true;
         else line_numbers = true;
     }
-    if (index + 2 > args->count || args->values[index][0] == '-') {
-        history_error(history, "%s", "usage: " GREP_USAGE);
+    /* In a pipeline after the first stage there is no FILE: the input is the pipe. */
+    bool from_pipe = pipe_input_fd >= 0;
+    if (index >= args->count || args->values[index][0] == '-' ||
+        (from_pipe ? index + 1 != args->count : index + 2 > args->count)) {
+        history_error(history, "%s", from_pipe ? "usage: ... | grep [-i] [-n] PATTERN"
+                                               : "usage: " GREP_USAGE);
         return;
     }
     const char *pattern = args->values[index++];
+    if (from_pipe) {
+        GrepLines grep = {
+            .history = history,
+            .pattern = pattern,
+            .pattern_length = strlen(pattern),
+            .ignore_case = ignore_case,
+            .line_numbers = line_numbers,
+        };
+        if (read_text_lines(pipe_input_fd, grep_line, &grep) < 0)
+            print_error(history, "grep", "(pipe)");
+        return;
+    }
     bool several = args->count - index > 1;
     for (; index < args->count; ++index) {
         const char *requested = args->values[index];
@@ -1056,6 +1119,35 @@ static bool parse_line_count(const char *text, unsigned long *out)
     return true;
 }
 
+/*
+ * Copy what is left on a pipe (at most PIPE_OUTPUT_CAP bytes, the most one stage can
+ * write) into an anonymous memory file and return it rewound, or -1 with errno.
+ */
+static int copy_pipe_to_memory(int input)
+{
+    int copy = memfd_create("case01-pipe", MFD_CLOEXEC);
+    if (copy < 0) return -1;
+    char chunk[4096];
+    size_t total = 0;
+    while (total < PIPE_OUTPUT_CAP) {
+        ssize_t amount = read(input, chunk, sizeof(chunk));
+        if (amount == 0) break;
+        if (amount < 0) {
+            if (errno == EINTR) continue;
+            goto fail;
+        }
+        if (!write_all(copy, chunk, (size_t)amount)) goto fail;
+        total += (size_t)amount;
+    }
+    if (lseek(copy, 0, SEEK_SET) < 0) goto fail;
+    return copy;
+fail:;
+    int saved_errno = errno;
+    close(copy);
+    errno = saved_errno;
+    return -1;
+}
+
 /* head/tail [-n N] FILE: the first or last N lines (default 10), shown as cat shows them. */
 static void head_tail_file(int root_fd, const char *cwd, const Arguments *args, bool tail,
                            History *history)
@@ -1063,18 +1155,35 @@ static void head_tail_file(int root_fd, const char *cwd, const Arguments *args, 
     const char *command = tail ? "tail" : "head";
     unsigned long count = LINE_COUNT_DEFAULT;
     const char *requested = NULL;
-    if (args->count == 2) {
-        requested = args->values[1];
-    } else if (args->count == 4 && strcmp(args->values[1], "-n") == 0 &&
-               parse_line_count(args->values[2], &count)) {
-        requested = args->values[3];
+    int fd;
+    if (pipe_input_fd >= 0) {
+        /* In a pipeline after the first stage: no FILE, the input is the pipe. */
+        if (!(args->count == 1 || (args->count == 3 && strcmp(args->values[1], "-n") == 0 &&
+                                   parse_line_count(args->values[2], &count)))) {
+            history_error(history, "usage: ... | %s [-n N]  (N: 1-1000)", command);
+            return;
+        }
+        requested = "(pipe)";
+        /* tail reads its input twice, which a pipe cannot do: keep a copy in memory first. */
+        fd = tail ? copy_pipe_to_memory(pipe_input_fd) : dup(pipe_input_fd);
+        if (fd < 0) {
+            print_error(history, command, requested);
+            return;
+        }
+    } else {
+        if (args->count == 2) {
+            requested = args->values[1];
+        } else if (args->count == 4 && strcmp(args->values[1], "-n") == 0 &&
+                   parse_line_count(args->values[2], &count)) {
+            requested = args->values[3];
+        }
+        if (!requested || !requested[0]) {
+            history_error(history, "%s", tail ? "usage: " TAIL_USAGE : "usage: " HEAD_USAGE);
+            return;
+        }
+        fd = open_case_file(root_fd, cwd, requested, command, history);
+        if (fd < 0) return;
     }
-    if (!requested || !requested[0]) {
-        history_error(history, "%s", tail ? "usage: " TAIL_USAGE : "usage: " HEAD_USAGE);
-        return;
-    }
-    int fd = open_case_file(root_fd, cwd, requested, command, history);
-    if (fd < 0) return;
     LineRange range = { .show = { .history = history }, .first = 0, .count = count };
     int result = 0;
     if (tail) {
@@ -1089,10 +1198,35 @@ static void head_tail_file(int root_fd, const char *cwd, const Arguments *args, 
 }
 
 /* wc FILE: lines ('\n' count), words (runs of non-space bytes) and bytes of the file. */
+static void wc_fd(int fd, const char *label, History *history);
+
 static void wc_file(int root_fd, const char *cwd, const char *requested, History *history)
 {
     int fd = open_case_file(root_fd, cwd, requested, "wc", history);
     if (fd < 0) return;
+    wc_fd(fd, requested, history);
+}
+
+/* wc FILE, or wc with no FILE after the first stage of a pipeline (the input is the pipe). */
+static void wc_command(int root_fd, const char *cwd, const Arguments *args, History *history)
+{
+    if (pipe_input_fd < 0) {
+        if (args->count != 2) history_error(history, "usage: wc FILE");
+        else wc_file(root_fd, cwd, args->values[1], history);
+        return;
+    }
+    if (args->count != 1) {
+        history_error(history, "usage: ... | wc");
+        return;
+    }
+    int fd = dup(pipe_input_fd);
+    if (fd < 0) print_error(history, "wc", "(pipe)");
+    else wc_fd(fd, NULL, history);
+}
+
+/* Count fd (taken over and closed); label is shown after the numbers unless it is NULL. */
+static void wc_fd(int fd, const char *label, History *history)
+{
     unsigned long long lines = 0, words = 0, bytes = 0;
     bool in_word = false;
     char chunk[4096];
@@ -1115,8 +1249,10 @@ static void wc_file(int root_fd, const char *cwd, const char *requested, History
             in_word = !space;
         }
     }
-    if (result == 0) history_printf(history, "%llu %llu %llu %s", lines, words, bytes, requested);
-    finish_case_file(fd, result, "wc", requested, history);
+    if (result == 0)
+        history_printf(history, "%llu %llu %llu%s%s", lines, words, bytes, label ? " " : "",
+                       label ? label : "");
+    finish_case_file(fd, result, "wc", label ? label : "(pipe)", history);
 }
 
 static const char *file_kind(mode_t mode)
@@ -1375,14 +1511,6 @@ static void render_shell(const char *cwd, const History *history)
     else mvaddstr(LINES - 2, 3, "investigator@jy-pc:~$ ");
     mvaddstr(LINES - 1, 3, "help: 도움말   |   exit: 집으로 돌아가기");
     refresh();
-}
-
-static bool require_count(const Arguments *args, size_t minimum, size_t maximum,
-                          const char *usage, History *history)
-{
-    if (args->count >= minimum && args->count <= maximum) return true;
-    history_error(history, "usage: %s", usage);
-    return false;
 }
 
 static int quit_now(const ShellHooks *hooks)
@@ -1748,26 +1876,7 @@ static ShellAction execute_command(int root_fd, char *cwd, const char *input, Hi
         if (!require_count(&args, 1, 1, "pwd", history)) return ACTION_CONTINUE;
         history_printf(history, "/%s", cwd);
     } else if (strcmp(command, "ls") == 0) {
-        if (!require_count(&args, 1, 3, "ls [-a] [DIR]", history)) return ACTION_CONTINUE;
-        bool hidden = false;
-        const char *path = "";
-        if (args.count == 2) {
-            if (args.values[1][0] == '-') {
-                if (!is_ls_option(args.values[1])) {
-                    history_printf(history, "ls: unknown option: %s", args.values[1]);
-                    return ACTION_CONTINUE;
-                }
-                hidden = true;
-            } else path = args.values[1];
-        } else if (args.count == 3) {
-            if (!is_ls_option(args.values[1])) {
-                history_printf(history, "ls: unknown option: %s", args.values[1]);
-                return ACTION_CONTINUE;
-            }
-            hidden = true;
-            path = args.values[2];
-        }
-        list_directory(root_fd, cwd, path, hidden, history);
+        ls_command(root_fd, cwd, &args, history);
     } else if (strcmp(command, "cd") == 0) {
         if (!require_count(&args, 1, 2, "cd [DIR]", history)) return ACTION_CONTINUE;
         change_directory(root_fd, cwd, args.count == 2 ? args.values[1] : "", history);
@@ -1785,8 +1894,7 @@ static ShellAction execute_command(int root_fd, char *cwd, const char *input, Hi
     } else if (strcmp(command, "head") == 0 || strcmp(command, "tail") == 0) {
         head_tail_file(root_fd, cwd, &args, command[0] == 't', history);
     } else if (strcmp(command, "wc") == 0) {
-        if (!require_count(&args, 2, 2, "wc FILE", history)) return ACTION_CONTINUE;
-        wc_file(root_fd, cwd, args.values[1], history);
+        wc_command(root_fd, cwd, &args, history);
     } else if (strcmp(command, "stat") == 0) {
         if (!require_count(&args, 2, 2, "stat FILE", history)) return ACTION_CONTINUE;
         stat_file(root_fd, cwd, args.values[1], history);
