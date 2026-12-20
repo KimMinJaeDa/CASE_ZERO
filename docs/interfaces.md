@@ -581,12 +581,17 @@ Rules:
 2. The Shell needs blocking input. A sets `timeout(-1)` before the call and restores its own timeout after it.
 3. The Shell calls `quit_requested()` after every input attempt **and after every hook call returns**. Input interrupted by a signal returns `ERR`, which counts as an attempt. If `quit_requested()` returns nonzero, the Shell returns `SHELL_EXIT_QUIT` immediately, without waiting for more input.
 4. `shell_run()` never changes the Evidence access state.
-5. Player commands are `ls [-a]`, `cd`, `pwd`, `cat`, `stat`, `timeline`, `relate`, `help`, `clear`, `exit`, and the registration command `register` (6.3). There is no unlock command: unlock is automatic (6.4). `ps`, `kill`, and `accuse` do not exist.
+5. Player commands are `ls [-a]`, `cd`, `pwd`, `cat`, `stat`, `grep`, `find`, `head`, `tail`, `wc`, `timeline`, `relate`, `help`, `clear`, `exit`, and the registration command `register` (6.3). There is no unlock command: unlock is automatic (6.4). `ps`, `kill`, and `accuse` do not exist.
 6. Before calling `submit_evidence` or `request_unlock`, the Shell should show a short status line (for example "Guardian 확인 중...") and `refresh()`, because the hook can block for up to A's reply timeout (10.3).
 7. `timeline` and `relate` take no arguments.
    - `timeline` lists case files in time order, using only each file's `mtime`, shown in KST (5.3). A file is not listed if any component of its path begins with `.`, so files inside hidden directories are excluded too.
    - `relate` shows the relations between registered evidence (IDs with `evidence_is_registered() == 1`). With fewer than two registered, it prints one notice line (wording is B's choice).
    - Both follow the Evidence access rules of 6.2: while access is disabled they never list, read, or reveal anything under `Evidence/`. They use no hook and no other module's API (Timeline is B-internal, 1.2).
+8. Search commands (added 2026-12-20). All are implemented in C inside the Shell; no external program is run (`exec`, `system`, `popen`). Files are opened like `cat`: the parent is resolved from the case root without following symlinks, the file is opened with `O_NOFOLLOW`, and only a regular file is read. A wrong option or argument count prints one `usage: ...` line.
+   - `grep [-i] [-n] PATTERN FILE...`: fixed-string search (not a regular expression). `-i` ignores ASCII case, `-n` adds line numbers, and with two or more files each line starts with `FILE:`. Options come before PATTERN, and PATTERN cannot start with `-`.
+   - `find [DIR] [-name PATTERN]`: entries below DIR (default: the current directory), matched with `fnmatch()` when `-name` is given, sorted, and shown as paths from the case root (a directory ends in `/`). Symbolic links are listed but never followed. At most 16 directory levels, 4096 results, and 16384 visited entries.
+   - `head [-n N] FILE`, `tail [-n N] FILE`: the first or last N lines (default 10, N from 1 to 1000).
+   - `wc FILE`: line count, word count, and byte count.
 
 ### 6.2 shell_set_evidence_access(enabled)
 
@@ -597,7 +602,7 @@ Rules:
 1. The state is disabled at process start.
 2. It persists across `shell_run()` calls, returns to the house, accusation, and retry.
 3. A may call it from inside a hook. The new state applies from the next command.
-4. While disabled, every command that touches files or directories (`ls`, `cd`, `cat`, `stat`, registration) denies `Evidence/` and everything under it.
+4. While disabled, every command that touches files or directories (`ls`, `cd`, `cat`, `stat`, `grep`, `find`, `head`, `tail`, `wc`, registration) denies `Evidence/` and everything under it. Every argument is normalized and checked as a path, even one that starts with `-`, except the arguments that are never used as a path: the `ls` option, `grep`'s leading `-i`/`-n` and its PATTERN, `find`'s `-name` and its PATTERN, and the `-n` of `head`/`tail` with its number. So `grep Evidence FILE` and `find . -name Evidence` are allowed, but a path such as `-/../Evidence` is denied. An argument that cannot be normalized is denied. `find` lists the `Evidence` folder itself but does not descend into it (the same as `ls`).
 5. When the state becomes disabled and the Shell's current directory is inside `Evidence/`, the Shell moves the current directory to the case root and prints a notice on its next screen update.
 6. The state is game-internal and never changes Linux permissions.
 

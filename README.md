@@ -82,6 +82,7 @@ CASE ZERO는 시스템프로그래밍 과목 팀 프로젝트로 만든 **Linux 
 | 📓 House | 수사 노트 | `Tab`으로 등록한 증거와 아직 비어 있는 자리(힌트 한 줄) 확인 |
 | 💻 Shell | Linux 유사 Shell | `ls [-a]`, `cd`, `pwd`, `cat`, `stat`, `help`, `clear`, `exit` |
 | ⏱️ Shell | 포렌식 도구 | `timeline`(수정 시각순 정렬), `relate`(등록한 증거 사이의 연결 고리) |
+| 🔎 Shell | 조사 명령 | `grep`(문자열 검색), `find`(이름으로 파일 찾기), `head`·`tail`(앞/뒤 N줄), `wc`(줄·단어·바이트 수) |
 | 🗂️ Shell | 샌드박스 | 사건 폴더 밖으로 나갈 수 없고, 잠긴 `Evidence`는 어떤 명령·경로로도 접근 불가 |
 | 🧾 Evidence | 증거 등록 | `register FILE`. Guardian이 먼저 승인한 증거만 로컬에 기록, 중복 집계 없음 |
 | 🛡️ Guardian | 인증 프로세스 | `fork`로 만든 별도 프로세스가 증거를 판정하고, 세 증거가 모이면 Evidence 해제 승인 |
@@ -210,7 +211,7 @@ sequenceDiagram
 
 | 기능 | 설명 |
 | --- | --- |
-| 명령 처리 | `ls [-a]`, `cd`, `pwd`, `cat`, `stat`, `timeline`, `register`, `relate`, `help`, `clear`, `exit`. 작은따옴표·큰따옴표 경로를 지원합니다. |
+| 명령 처리 | `ls [-a]`, `cd`, `pwd`, `cat`, `stat`, `grep`, `find`, `head`, `tail`, `wc`, `timeline`, `register`, `relate`, `help`, `clear`, `exit`. 작은따옴표·큰따옴표 경로를 지원합니다. 외부 프로그램을 실행하지 않고 모두 C로 직접 구현했습니다. |
 | 샌드박스 | 사건 폴더 fd 하나를 기준으로 `openat`/`fstatat`과 `O_NOFOLLOW`로 경로를 따라가 바깥으로 나갈 수 없습니다. |
 | Evidence 접근 제한 | 잠긴 동안 `Evidence`는 모든 명령과 경로 표기(`./`, `../`, 중복 `/` 등)에서 거부되고, 권한이 회수되면 루트로 이동합니다. |
 | 사건 데이터 준비 | 시작할 때 `utimensat`으로 사건 파일의 수정 시각을 이야기 속 시각에 맞춥니다. |
@@ -355,6 +356,11 @@ make clean   # case01과 logs/ 삭제
 | `pwd` | 현재 위치 |
 | `cat FILE` | 파일 내용 보기 |
 | `stat FILE` | 파일 정보 (수정 시각 등, KST) |
+| `grep [-i] [-n] PATTERN FILE...` | 파일에서 고정 문자열 찾기 (`-i`: 영문 대소문자 무시, `-n`: 줄 번호, 파일이 여럿이면 `파일명:` 표시) |
+| `find [DIR] [-name PATTERN]` | 이름으로 파일 찾기 (`-name '*.log'`처럼 와일드카드 사용, 사건 폴더 기준 경로로 정렬해 출력) |
+| `head [-n N] FILE` | 파일 앞부분 N줄 보기 (기본 10줄, N은 1~1000) |
+| `tail [-n N] FILE` | 파일 뒷부분 N줄 보기 (기본 10줄, N은 1~1000) |
+| `wc FILE` | 줄 수, 단어 수, 바이트 수 |
 | `timeline` | 파일을 수정 시각순으로 보기 |
 | `register FILE` | 파일을 증거로 등록 (Guardian 인증) |
 | `relate` | 등록한 증거 사이의 연결 고리 보기 (증거 2개 이상) |
@@ -500,7 +506,7 @@ tests/b/b_note_resize_test.sh
 | 장르 | Linux 터미널 기반 디지털 포렌식 추리 게임 |
 | 핵심 구조 | 게임 프로세스(메인 스레드 + 감시 스레드) ↔ Guardian 프로세스(IPC 처리기 + inotify 스레드) |
 | 플레이 흐름 | 브리핑 → 집 탐색 → Shell 조사 → 증거 3개 등록 → Evidence 해제 → 범인 지목 |
-| Shell 명령 | 11개 (`ls`, `cd`, `pwd`, `cat`, `stat`, `timeline`, `register`, `relate`, `help`, `clear`, `exit`) |
+| Shell 명령 | 16개 (`ls`, `cd`, `pwd`, `cat`, `stat`, `grep`, `find`, `head`, `tail`, `wc`, `timeline`, `register`, `relate`, `help`, `clear`, `exit`) |
 | IPC 메시지 | 12종 |
 | 코드 규모 | `src/` 약 5,300줄, `tests/` 약 4,600줄 (2026-11-27 main 기준) |
 | 개발 환경 | Ubuntu 24.04 (WSL2), C11, GCC, Makefile, ncursesw, pthread |
