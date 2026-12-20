@@ -3,7 +3,7 @@
  * It covers ls/cd/cat/stat/register and the search commands grep/find/head/tail/wc, checks that
  * search terms (grep PATTERN, find -name PATTERN) are not over-blocked, that find does not
  * enter Evidence/ while access is disabled, and that symbolic links into Evidence/ are never
- * followed.
+ * followed. Pipelines (CMD | CMD [| CMD]) are tried with the path in each stage.
  *
  * It includes src/shell/shell.c so it can call the static execute_command() directly,
  * without ncurses screens or Guardian. Build and run from the repository root:
@@ -131,8 +131,16 @@ static const char *const COMMANDS[] = {
     "grep x %s", "grep -i -n x %s", "grep x Documents/todo.txt %s", "grep -n Evidence %s",
     "find %s", "find %s -name '*'", "find %s -name Evidence",
     "head %s", "head -n 5 %s", "tail %s", "tail -n 5 %s", "wc %s",
+    /* Pipelines: the path in the first stage, in a later stage, and in an invalid shape. */
+    "cat %s | grep x", "cat %s | grep x | head -n 5", "cat Documents/todo.txt | grep x %s",
+    "cat Documents/todo.txt | head %s", "cat Documents/todo.txt | grep x | wc %s",
+    "grep x %s | head -n 5", "grep -i -n x Documents/todo.txt %s | wc",
+    "find %s | grep x", "find %s -name '*' | tail -n 3", "ls %s | wc", "ls -a %s | grep x",
+    "head -n 5 %s | tail -n 2", "tail %s | grep -n x | wc", "wc %s | grep x",
+    "cat Documents/todo.txt | cat %s",
 };
 #define ORIGINAL_COMMAND_COUNT 7
+#define SEARCH_COMMAND_COUNT 12
 
 static int total_attempts;
 
@@ -219,6 +227,14 @@ static void check_search_commands(void)
     CHECK(history_has(history, from, "Guardian이 접근을 차단했습니다"),
           "find with an extra Evidence argument is checked");
 
+    /* Pipelines: a search term in a later stage is not a path. */
+    run(cwd, "", "cat Logs/.guardian.log | grep Evidence | head -n 1", history, &from);
+    CHECK(!history_has(history, from, "차단") && history_has(history, from, "보호 대상: Evidence/"),
+          "cat FILE | grep Evidence | head is not blocked");
+    run(cwd, "", "find | grep Evidence", history, &from);
+    CHECK(history->count == 2 && history_has_line(history, from, "Evidence/"),
+          "find | grep Evidence (access disabled) shows only Evidence/");
+
     /* find: Evidence/ is listed but never entered while access is disabled. */
     run(cwd, "", "find", history, &from);
     CHECK(history_has_line(history, from, "Evidence/") &&
@@ -242,6 +258,9 @@ static void check_search_commands(void)
           "find -name '*note*' (access enabled) finds the note");
     run(cwd, "", "grep -n minho Evidence/account_handover_note.txt", history, &from);
     CHECK(history_has(history, from, "민호 계정"), "grep inside Evidence works once access is enabled");
+    run(cwd, "", "cat Evidence/account_handover_note.txt | grep minho | wc", history, &from);
+    CHECK(history->count == 2 && !history_has(history, from, "차단"),
+          "a pipeline inside Evidence works once access is enabled");
     run(cwd, "", "head -n 1 Evidence/account_handover_note.txt", history, &from);
     CHECK(history_has_line(history, from, "[메모] 2026-11-03"),
           "head inside Evidence works once access is enabled");
@@ -415,8 +434,10 @@ int main(void)
             check_denied("");
             check_denied("Documents");
             check_denied("Logs");
-            printf("INFO  bypass attempts: %d in total (%d before the search commands)\n",
-                   total_attempts, ORIGINAL_COMMAND_COUNT * 23 * 3);
+            printf("INFO  bypass attempts: %d in total (original %d, search commands %d, "
+                   "pipelines %d)\n", total_attempts, ORIGINAL_COMMAND_COUNT * 23 * 3,
+                   SEARCH_COMMAND_COUNT * 23 * 3,
+                   total_attempts - (ORIGINAL_COMMAND_COUNT + SEARCH_COMMAND_COUNT) * 23 * 3);
             check_search_commands();
             check_symlinks();
             check_other_behaviour();
