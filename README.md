@@ -407,6 +407,7 @@ tests/b/b_note_resize_test.sh
 | `b_ls_repeat_test.c` | 루트 `ls` 반복 시 빈 목록이 나오지 않고 fd 누수 없음 |
 | `b_register_retry_test.c` | Guardian 승인 후 로컬 기록 실패 → 재시도 → 해제 1회 |
 | `b_help_test.c` | `help` 문구 |
+| `b_shell_search_test.c` | grep, find, head/tail, wc 출력과 fd 누수 없음 |
 | `b_note_resize_test.sh` | 작은 화면에서 메모 뷰어, 닫은 뒤 크기 변경 |
 | `b_shell_resize_test.sh` | 입력 중 크기 변경 시 명령 취소, 닫힌 입력에서 종료 |
 
@@ -460,7 +461,7 @@ tests/b/b_note_resize_test.sh
 | Signal Handling | `sigaction`, `pthread_sigmask`, `SIG_IGN` | 시그널은 메인 스레드만 받게 하고 안전 종료, Guardian 자식은 터미널 시그널 무시 (A, C) |
 | I/O Multiplexing | `poll`, `pipe2` | Guardian의 IPC·감시 이벤트 대기, 감시 스레드 → 처리기 내부 파이프 (C) |
 | File Monitoring | `inotify_init1`, `inotify_add_watch` | `Evidence/` 생성·수정·삭제 감지 (C) |
-| File System | `openat`, `fstatat`, `fdopendir`, `O_NOFOLLOW` | 사건 폴더 fd 기준 샌드박스, 심볼릭 링크로 탈출 방지 (B) |
+| File System | `openat`, `fstatat`, `fdopendir`, `O_NOFOLLOW`, `fnmatch`, `lseek` | 사건 폴더 fd 기준 샌드박스, 심볼릭 링크로 탈출 방지, find 재귀 순회, tail 두 번 읽기 (B) |
 | File Metadata | `utimensat`, `stat`의 mtime | 사건 파일 수정 시각 설정, `stat`·`timeline` 포렌식 단서 (B) |
 | Time | `clock_gettime` | 응답 대기 기한, 로그 시각 (A, C) |
 | Terminal UI | ncursesw, `KEY_RESIZE` | 집·Shell·노트·뷰어 화면, 한글 폭 처리, 창 크기 변경 대응 (A, B) |

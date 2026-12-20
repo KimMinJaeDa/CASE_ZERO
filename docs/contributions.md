@@ -4,6 +4,7 @@
 
 - 담당: A 김민재(GitHub `KimMinJaeDa`), B 김도연(`y3arkim`), C 이은호(`rolirlo`)
 - 상태: **완료** = main에 병합되어 동작함 / **선택 미구현** = "시간 여유가 있을 때 구현할 기능"(story.md §11.4)으로 구현하지 않음 / **미구현** = 선택 항목이 아니지만 구현하지 않음
+- **PR 검토 중** = PR을 올렸지만 아직 main에 병합되지 않음
 - "main 직접"은 PR 제도를 쓰기 전(11/16~11/19) main에 바로 들어간 커밋이다.
 - 대표 커밋은 기능이 처음 동작하게 된 커밋이다. 이후 수정 커밋은 비고에 적는다.
 
@@ -39,6 +40,8 @@
 | A-26 | 스레드 종료 대기 | #9 | `3fad32d` | 완료 | |
 | — | 게임 시작 사건 브리핑 | #29 | `1573a2e` | 완료 | 기능 ID 없음 |
 | — | 전체 흐름 테스트 | #26 | `ee00b03` | 완료 | `tests/a/full_flow_test.sh` |
+| — | Shell 조사 명령(grep, find, head/tail, wc) | #35 | `33bebb0` | PR 검토 중 | 2026-12-20. 기능 ID 없음. find `3f38411`, head/tail `80e2bd9`, wc `6f13432`, cat 공통 함수 분리 `0ae6c58`. Shell은 B 영역이라 B 리뷰 필요 |
+| — | Evidence 검사 수정(경로가 아닌 인자 제외) | #35 | `575801e` | PR 검토 중 | 2026-12-20. `grep Evidence FILE`, `find . -name Evidence` 과잉 차단 해소. 우회 시도 테스트 483회 → 1311회 |
 
 ## B — Shell / Filesystem / Forensics / 증거 (김도연)
 
