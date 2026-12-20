@@ -650,6 +650,105 @@ static void cat_file(int root_fd, const char *cwd, const char *requested, Histor
     finish_case_file(fd, result, "cat", requested, history);
 }
 
+#define GREP_USAGE "grep [-i] [-n] PATTERN FILE..."
+
+static unsigned char ascii_lower(unsigned char ch)
+{
+    return ch >= 'A' && ch <= 'Z' ? (unsigned char)(ch - 'A' + 'a') : ch;
+}
+
+/* Fixed-string search (no regular expressions); ignore_case folds ASCII letters only. */
+static bool contains_text(const char *text, size_t length, const char *pattern,
+                          size_t pattern_length, bool ignore_case)
+{
+    if (pattern_length > length) return false;
+    for (size_t start = 0; start + pattern_length <= length; ++start) {
+        size_t i = 0;
+        while (i < pattern_length) {
+            unsigned char a = (unsigned char)text[start + i];
+            unsigned char b = (unsigned char)pattern[i];
+            if (ignore_case ? ascii_lower(a) != ascii_lower(b) : a != b) break;
+            ++i;
+        }
+        if (i == pattern_length) return true;
+    }
+    return false;
+}
+
+/* A LineHandler that shows the lines containing the pattern. */
+typedef struct {
+    History *history;
+    const char *pattern;
+    size_t pattern_length;
+    bool ignore_case;
+    bool line_numbers;
+    const char *file_label;  /* shown as "FILE:" when more than one file is searched */
+    unsigned long line_number;
+    bool inside_line;        /* the previous piece was a LINE_PART of the same line */
+} GrepLines;
+
+static bool grep_line(void *context, const char *text, size_t length, LineEnd end)
+{
+    GrepLines *grep = context;
+    /* A line longer than FILE_LINE_CAP is searched piece by piece under one line number. */
+    if (!grep->inside_line) ++grep->line_number;
+    grep->inside_line = end == LINE_PART;
+    if (!contains_text(text, length, grep->pattern, grep->pattern_length, grep->ignore_case))
+        return true;
+
+    TextWrap wrap = { .used = 0 };
+    if (grep->file_label) {
+        text_wrap_put(grep->history, &wrap, grep->file_label, strlen(grep->file_label));
+        text_wrap_put(grep->history, &wrap, ":", 1);
+    }
+    if (grep->line_numbers) {
+        char number[32];
+        int written = snprintf(number, sizeof(number), "%lu:", grep->line_number);
+        if (written > 0 && (size_t)written < sizeof(number))
+            text_wrap_put(grep->history, &wrap, number, (size_t)written);
+    }
+    text_wrap_put(grep->history, &wrap, text, length);
+    text_wrap_end(grep->history, &wrap);
+    return true;
+}
+
+static bool is_grep_option(const char *arg)
+{
+    return strcmp(arg, "-i") == 0 || strcmp(arg, "-n") == 0;
+}
+
+/* grep [-i] [-n] PATTERN FILE...: options come first; PATTERN never starts with '-'. */
+static void grep_files(int root_fd, const char *cwd, const Arguments *args, History *history)
+{
+    bool ignore_case = false, line_numbers = false;
+    size_t index = 1;
+    for (; index < args->count && is_grep_option(args->values[index]); ++index) {
+        if (args->values[index][1] == 'i') ignore_case = true;
+        else line_numbers = true;
+    }
+    if (index + 2 > args->count || args->values[index][0] == '-') {
+        history_add(history, "usage: " GREP_USAGE);
+        return;
+    }
+    const char *pattern = args->values[index++];
+    bool several = args->count - index > 1;
+    for (; index < args->count; ++index) {
+        const char *requested = args->values[index];
+        int fd = open_case_file(root_fd, cwd, requested, "grep", history);
+        if (fd < 0) continue;
+        GrepLines grep = {
+            .history = history,
+            .pattern = pattern,
+            .pattern_length = strlen(pattern),
+            .ignore_case = ignore_case,
+            .line_numbers = line_numbers,
+            .file_label = several ? requested : NULL,
+        };
+        int result = read_text_lines(fd, grep_line, &grep);
+        finish_case_file(fd, result, "grep", requested, history);
+    }
+}
+
 static const char *file_kind(mode_t mode)
 {
     if (S_ISREG(mode)) return "regular file";
@@ -1263,6 +1362,8 @@ static ShellAction execute_command(int root_fd, char *cwd, const char *input, Hi
             strcmp(normalized, FINAL_NOTE_PATH) == 0)
             return view_final_note(root_fd, cwd, history, hooks);
         cat_file(root_fd, cwd, args.values[1], history);
+    } else if (strcmp(command, "grep") == 0) {
+        grep_files(root_fd, cwd, &args, history);
     } else if (strcmp(command, "stat") == 0) {
         if (!require_count(&args, 2, 2, "stat FILE", history)) return ACTION_CONTINUE;
         stat_file(root_fd, cwd, args.values[1], history);
