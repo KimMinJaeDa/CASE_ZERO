@@ -32,11 +32,29 @@
 #define SHELL_MIN_LINES 20
 #define SHELL_MIN_COLS 80
 
+/* Most bytes one pipeline stage may write into its output pipe, and into the error pipe. */
+#define PIPE_OUTPUT_CAP (256 * 1024)
+#define PIPE_ERROR_CAP (16 * 1024)
+
+/*
+ * Where a pipeline stage writes instead of the history (child process only). Output rows go
+ * to out_fd, error and usage lines to err_fd (like stdout and stderr), one row per line.
+ */
+typedef struct {
+    int out_fd;
+    int err_fd;
+    size_t out_bytes;
+    size_t err_bytes;
+    bool out_stopped;   /* write failed (EPIPE: the next stage ended) or PIPE_OUTPUT_CAP reached */
+    bool err_stopped;
+} PipeOutput;
+
 typedef struct {
     char rows[HISTORY_CAP][LINE_CAP];
     size_t first;
     size_t count;
     bool dropped_oldest;
+    PipeOutput *pipe;   /* NULL: rows go to the screen history (always, outside a pipeline) */
 } History;
 
 typedef struct {
@@ -139,9 +157,54 @@ static bool is_ls_option(const char *arg)
     return strcmp(arg, "-a") == 0 || strcmp(arg, "-la") == 0 || strcmp(arg, "-al") == 0;
 }
 
+/* Write all of text, then '\n'. Returns false on an error (EPIPE included). */
+static bool write_row(int fd, const char *text, size_t length)
+{
+    char row[LINE_CAP + 1];
+    memcpy(row, text, length);
+    row[length++] = '\n';
+    size_t done = 0;
+    while (done < length) {
+        ssize_t amount = write(fd, row + done, length - done);
+        if (amount < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        done += (size_t)amount;
+    }
+    return true;
+}
+
+/* Send one row to a pipe, keeping within cap; after a failure or the cap nothing more is sent. */
+static void pipe_send(int fd, size_t *bytes, bool *stopped, size_t cap, const char *text,
+                      size_t length)
+{
+    if (*stopped) return;
+    if (*bytes + length + 1 > cap) {
+        *stopped = true;
+        return;
+    }
+    int saved_errno = errno;
+    if (!write_row(fd, text, length)) *stopped = true;
+    else *bytes += length + 1;
+    errno = saved_errno;
+}
+
 static void history_push(History *history, const char *text, size_t length)
 {
     if (length >= LINE_CAP) length = LINE_CAP - 1;
+    if (history->pipe) {
+        PipeOutput *pipe = history->pipe;
+        bool was_stopped = pipe->out_stopped;
+        pipe_send(pipe->out_fd, &pipe->out_bytes, &pipe->out_stopped, PIPE_OUTPUT_CAP, text,
+                  length);
+        if (!was_stopped && pipe->out_stopped && pipe->out_bytes + length + 1 > PIPE_OUTPUT_CAP) {
+            static const char note[] = "pipe: output limited to 262144 bytes per command";
+            pipe_send(pipe->err_fd, &pipe->err_bytes, &pipe->err_stopped, PIPE_ERROR_CAP, note,
+                      sizeof(note) - 1);
+        }
+        return;
+    }
     size_t slot;
     if (history->count < HISTORY_CAP) {
         slot = (history->first + history->count) % HISTORY_CAP;
@@ -236,6 +299,33 @@ static void history_printf(History *history, const char *format, ...)
         return;
     }
     history_add_text(history, buffer);
+}
+
+/*
+ * An error or usage line. It goes to the history like history_printf(), except inside a
+ * pipeline stage, where it goes to the error pipe so it is shown and not passed on to the
+ * next command.
+ */
+static void history_error(History *history, const char *format, ...)
+{
+    char buffer[PATH_CAP + 512];
+    va_list args;
+    va_start(args, format);
+    int result = vsnprintf(buffer, sizeof(buffer), format, args);
+    va_end(args);
+    if (result < 0) snprintf(buffer, sizeof(buffer), "output formatting error");
+    if (!history->pipe) {
+        history_add_text(history, buffer);
+        return;
+    }
+    PipeOutput *pipe = history->pipe;
+    char *save = NULL;
+    for (char *line = strtok_r(buffer, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        size_t length = strlen(line);
+        if (length >= LINE_CAP) length = LINE_CAP - 1;
+        pipe_send(pipe->err_fd, &pipe->err_bytes, &pipe->err_stopped, PIPE_ERROR_CAP, line,
+                  length);
+    }
 }
 
 static bool normalize_path(const char *cwd, const char *input, char *out, size_t out_size)
@@ -353,7 +443,7 @@ static int open_case_root(const char *path)
 static void print_error(History *history, const char *operation, const char *path)
 {
     int saved_errno = errno;
-    history_printf(history, "%s: %s: %s", operation, path, strerror(saved_errno));
+    history_error(history, "%s: %s: %s", operation, path, strerror(saved_errno));
 }
 
 static int compare_names(const void *left, const void *right)
@@ -438,8 +528,8 @@ static void list_directory(int root_fd, const char *cwd, const char *requested,
         errno = scan_error;
         print_error(history, "ls", requested[0] ? requested : ".");
     }
-    if (limited) history_add(history, "ls: listing limited to 4096 entries");
-    if (allocation_failed) history_add(history, "ls: memory limit reached; listing is partial");
+    if (limited) history_error(history, "%s", "ls: listing limited to 4096 entries");
+    if (allocation_failed) history_error(history, "%s", "ls: memory limit reached; listing is partial");
 }
 
 static bool change_directory(int root_fd, char *cwd, const char *requested, History *history)
@@ -555,7 +645,7 @@ static int open_case_file(int root_fd, const char *cwd, const char *requested,
     }
     if (!S_ISREG(st.st_mode)) {
         close(fd);
-        history_printf(history, "%s: target is not a regular file", operation);
+        history_error(history, "%s: target is not a regular file", operation);
         return -1;
     }
     return fd;
@@ -641,7 +731,7 @@ static bool show_line(void *context, const char *text, size_t length, LineEnd en
 static void cat_file(int root_fd, const char *cwd, const char *requested, History *history)
 {
     if (!requested[0]) {
-        history_add(history, "usage: cat FILE");
+        history_error(history, "%s", "usage: cat FILE");
         return;
     }
     int fd = open_case_file(root_fd, cwd, requested, "cat", history);
@@ -728,7 +818,7 @@ static void grep_files(int root_fd, const char *cwd, const Arguments *args, Hist
         else line_numbers = true;
     }
     if (index + 2 > args->count || args->values[index][0] == '-') {
-        history_add(history, "usage: " GREP_USAGE);
+        history_error(history, "%s", "usage: " GREP_USAGE);
         return;
     }
     const char *pattern = args->values[index++];
@@ -887,7 +977,7 @@ static void find_files(int root_fd, const char *cwd, const Arguments *args, Hist
         valid = start[0] != '-' && strcmp(args->values[2], "-name") == 0;
     }
     if (!valid) {
-        history_add(history, "usage: " FIND_USAGE);
+        history_error(history, "%s", "usage: " FIND_USAGE);
         return;
     }
     char normalized[PATH_CAP];
@@ -915,10 +1005,10 @@ static void find_files(int root_fd, const char *cwd, const Arguments *args, Hist
     }
     free(state.paths);
     if (state.limited)
-        history_add(history, "find: search limited to 4096 results / 16384 entries");
-    if (state.too_deep) history_add(history, "find: directories deeper than 16 levels were skipped");
-    if (state.too_long) history_add(history, "find: entries with too long a path were skipped");
-    if (state.allocation_failed) history_add(history, "find: memory limit reached; results are partial");
+        history_error(history, "%s", "find: search limited to 4096 results / 16384 entries");
+    if (state.too_deep) history_error(history, "%s", "find: directories deeper than 16 levels were skipped");
+    if (state.too_long) history_error(history, "%s", "find: entries with too long a path were skipped");
+    if (state.allocation_failed) history_error(history, "%s", "find: memory limit reached; results are partial");
 }
 
 #define HEAD_USAGE "head [-n N] FILE  (N: 1-1000)"
@@ -980,7 +1070,7 @@ static void head_tail_file(int root_fd, const char *cwd, const Arguments *args, 
         requested = args->values[3];
     }
     if (!requested || !requested[0]) {
-        history_add(history, tail ? "usage: " TAIL_USAGE : "usage: " HEAD_USAGE);
+        history_error(history, "%s", tail ? "usage: " TAIL_USAGE : "usage: " HEAD_USAGE);
         return;
     }
     int fd = open_case_file(root_fd, cwd, requested, command, history);
@@ -1291,7 +1381,7 @@ static bool require_count(const Arguments *args, size_t minimum, size_t maximum,
                           const char *usage, History *history)
 {
     if (args->count >= minimum && args->count <= maximum) return true;
-    history_printf(history, "usage: %s", usage);
+    history_error(history, "usage: %s", usage);
     return false;
 }
 
